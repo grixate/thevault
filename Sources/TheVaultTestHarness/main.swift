@@ -32,6 +32,12 @@ try await testSpacesAndRestoreFlow()
 try await testTagsAssignAndFilterNotes()
 try await testProviderRouterLogsCancelledRemotePreview()
 try testObjectExtractionPayloadDecodesSnakeCase()
+try testFallbackTitleRules()
+try await testEditorFoundationMigrationAndDraftRecovery()
+try testBlockParserSourceRangesAndTypes()
+try testUTF16RangesRoundTripMixedText()
+try await testObjectSourceSpanValidation()
+try await testNoteVersionSnapshotsPersist()
 print("TheVaultTestHarness: all checks passed")
 
 func testMigrationsCreateRequiredTables() throws {
@@ -227,8 +233,116 @@ func testObjectExtractionPayloadDecodesSnakeCase() throws {
     try expect(payload.objects.first?.sourceQuote == "Decision: Stay local-first", "object extraction payload did not decode source_quote")
 }
 
+func testFallbackTitleRules() throws {
+    let note = Note(title: "", body: "\n\n### Привет, The Vault\nBody")
+    try expect(note.displayTitle == "Привет, The Vault", "fallback title did not strip heading markers")
+    let long = Note(title: "", body: String(repeating: "a", count: 100))
+    try expect(long.displayTitle.count == 80, "fallback title was not capped")
+    try expect(Note(title: "", body: "\n\n").displayTitle == "Untitled", "empty fallback title did not use Untitled")
+}
+
+func testEditorFoundationMigrationAndDraftRecovery() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let columns = try await db.writer.read { database in
+        try String.fetchAll(database, sql: "SELECT name FROM pragma_table_info('notes')")
+    }
+    try expect(columns.contains("body_hash"), "notes.body_hash missing")
+    try expect(columns.contains("body_revision"), "notes.body_revision missing")
+    try expect(columns.contains("pinned_at"), "notes.pinned_at missing")
+    let tables = try await db.writer.read { database in
+        try String.fetchAll(database, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    try expect(tables.contains("editor_drafts"), "editor_drafts table missing")
+    try expect(tables.contains("note_versions"), "note_versions table missing")
+    try expect(tables.contains("object_source_spans"), "object_source_spans table missing")
+
+    let repo = NoteRepository(database: db)
+    let draftStore = EditorDraftStore(database: db)
+    let note = try await repo.createNote(title: "Draft", body: "Saved")
+    try await draftStore.save(EditorDraft(noteID: note.id, title: "Draft", body: "Unsaved 🧠", bodyRevision: note.bodyRevision))
+    let draft = try await draftStore.draft(noteID: note.id)
+    try expect(draft?.body == "Unsaved 🧠", "editor draft did not persist")
+}
+
+func testBlockParserSourceRangesAndTypes() throws {
+    let parser = BlockParser()
+    let body = """
+    # Heading
+
+    Paragraph one
+    continues here.
+    - item
+    - [ ] task
+    > quote
+    ```
+    let x = 1
+    ```
+    ![[attachment:att_123]]
+    """
+    let note = Note(id: "note_ranges", title: "Title", body: body)
+    let blocks = parser.parse(note: note)
+    try expect(blocks.contains { $0.type == .paragraph && $0.text.contains("continues here") }, "paragraph block did not merge consecutive lines")
+    try expect(blocks.contains { $0.type == .listItem }, "list item block missing")
+    try expect(blocks.contains { $0.type == .checkbox }, "checkbox block missing")
+    try expect(blocks.contains { $0.type == .quote }, "quote block missing")
+    try expect(blocks.contains { $0.type == .code }, "code block missing")
+    try expect(blocks.contains { $0.type == .attachment }, "attachment block missing")
+    let paragraph = try blocks.first { $0.type == .paragraph }.unwrap("paragraph missing")
+    try expect(TextRange.safeSubstring(paragraph.range, in: body)?.contains("Paragraph one") == true, "paragraph range did not slice source")
+}
+
+func testUTF16RangesRoundTripMixedText() throws {
+    let text = "Привет, The Vault\nemoji 🧠✨ inside text\ncafé with accent\nсемантический поиск + local-first AI"
+    for quote in ["Привет", "🧠✨", "café", "семантический поиск"] {
+        let range = try TextRange.utf16Range(of: quote, in: text).unwrap("quote range missing")
+        try expect(TextRange.safeSubstring(range, in: text) == quote, "UTF-16 range failed for \(quote)")
+    }
+}
+
+func testObjectSourceSpanValidation() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let repo = NoteRepository(database: db)
+    let spanStore = ObjectSourceSpanStore(database: db)
+    let note = try await repo.createNote(title: "Source", body: "Decision: Работать offline by default.")
+    let block = try await repo.blocks(noteID: note.id).first { $0.type == .paragraph }.unwrap("source block missing")
+    let object = VaultObject(
+        type: .decision,
+        title: "Work offline",
+        summary: "",
+        sourceNoteID: note.id,
+        sourceBlockID: block.id,
+        sourceQuote: "Работать offline",
+        confidence: 0.9,
+        status: .accepted,
+        createdByProvider: "local",
+        createdByModel: "mock",
+        promptVersion: "object_extractor_v1",
+        sourceContentHash: block.contentHash
+    )
+    let span = try spanStore.validatedSpan(object: object, block: block).unwrap("source span was not validated")
+    try expect(TextRange.safeSubstring(span.range, in: note.body) == "Работать offline", "object source span did not point to exact quote")
+}
+
+func testNoteVersionSnapshotsPersist() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let repo = NoteRepository(database: db)
+    let versions = NoteVersionStore(database: db)
+    let note = try await repo.createNote(title: "History", body: "Original body")
+    try await versions.createSnapshot(note: note, reason: "manual_snapshot")
+    let fetched = try await versions.versions(noteID: note.id)
+    try expect(fetched.first?.body == "Original body", "note version body did not persist")
+    try expect(fetched.first?.reason == "manual_snapshot", "note version reason did not persist")
+}
+
 struct RejectingConfirmer: RemoteContextConfirmer {
     func confirmRemoteContext(_ preview: RemoteContextPreview) async -> Bool {
         false
+    }
+}
+
+extension Optional {
+    func unwrap(_ message: String) throws -> Wrapped {
+        guard let value = self else { throw HarnessFailure.failed(message) }
+        return value
     }
 }

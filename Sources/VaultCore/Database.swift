@@ -187,6 +187,110 @@ public final class VaultDatabase: Sendable {
                 table.column("created_at", .text).notNull()
             }
         }
+        migrator.registerMigration("v2_editor_foundation") { db in
+            try db.alter(table: "notes") { table in
+                table.add(column: "body_hash", .text).notNull().defaults(to: "")
+                table.add(column: "body_revision", .integer).notNull().defaults(to: 0)
+                table.add(column: "pinned_at", .text)
+            }
+            try db.alter(table: "blocks") { table in
+                table.add(column: "start_utf16", .integer).notNull().defaults(to: 0)
+                table.add(column: "length_utf16", .integer).notNull().defaults(to: 0)
+                table.add(column: "ordinal", .integer).notNull().defaults(to: 0)
+                table.add(column: "body_revision", .integer).notNull().defaults(to: 0)
+                table.add(column: "deleted_at", .text)
+            }
+            try db.create(index: "idx_blocks_note_revision", on: "blocks", columns: ["note_id", "body_revision"])
+            try db.create(table: "editor_drafts", ifNotExists: true) { table in
+                table.column("note_id", .text).primaryKey().references("notes", onDelete: .cascade)
+                table.column("title", .text).notNull().defaults(to: "")
+                table.column("body", .text).notNull().defaults(to: "")
+                table.column("body_hash", .text).notNull()
+                table.column("body_revision", .integer).notNull()
+                table.column("updated_at", .text).notNull()
+                table.column("recovered_at", .text)
+            }
+            try db.create(table: "note_versions", ifNotExists: true) { table in
+                table.column("id", .text).primaryKey()
+                table.column("note_id", .text).notNull().references("notes", onDelete: .cascade)
+                table.column("title", .text).notNull().defaults(to: "")
+                table.column("body", .text).notNull().defaults(to: "")
+                table.column("body_hash", .text).notNull()
+                table.column("body_revision", .integer).notNull()
+                table.column("reason", .text).notNull()
+                table.column("created_at", .text).notNull()
+            }
+            try db.create(table: "object_source_spans", ifNotExists: true) { table in
+                table.column("object_id", .text).primaryKey().references("objects", onDelete: .cascade)
+                table.column("note_id", .text).notNull().references("notes", onDelete: .cascade)
+                table.column("block_id", .text).notNull().references("blocks", onDelete: .cascade)
+                table.column("quote", .text).notNull()
+                table.column("start_utf16", .integer).notNull()
+                table.column("length_utf16", .integer).notNull()
+                table.column("body_revision", .integer).notNull()
+                table.column("content_hash", .text).notNull()
+                table.column("created_at", .text).notNull()
+            }
+            try db.create(index: "idx_object_source_spans_note", on: "object_source_spans", columns: ["note_id", "block_id"])
+
+            let rows = try Row.fetchAll(db, sql: "SELECT * FROM notes")
+            let parser = BlockParser()
+            for row in rows {
+                var note = Note(
+                    id: row["id"],
+                    title: row["title"],
+                    body: row["body"],
+                    bodyHash: Hashing.sha256(row["body"] as String),
+                    bodyRevision: row["body_revision"],
+                    spaceID: row["space_id"],
+                    pinned: row["pinned"],
+                    pinnedAt: (row["pinned_at"] as String?).map(VaultDate.date),
+                    archived: row["archived"],
+                    deletedAt: (row["deleted_at"] as String?).map(VaultDate.date),
+                    createdAt: VaultDate.date(row["created_at"]),
+                    updatedAt: VaultDate.date(row["updated_at"])
+                )
+                if note.bodyHash.isEmpty {
+                    note.bodyHash = Hashing.sha256(note.body)
+                }
+                try db.execute(
+                    sql: "UPDATE notes SET body_hash = ?, body_revision = ? WHERE id = ?",
+                    arguments: [note.bodyHash, note.bodyRevision, note.id]
+                )
+                let existing = try Row.fetchAll(db, sql: "SELECT * FROM blocks WHERE note_id = ? ORDER BY sort_index", arguments: [note.id])
+                    .map(NoteRepository.block(from:))
+                let blocks = parser.parse(note: note, existingBlocks: existing)
+                for block in blocks {
+                    try db.execute(
+                        sql: """
+                        INSERT INTO blocks (
+                          id, note_id, type, text, sort_index, content_hash, heading_path,
+                          created_at, updated_at, start_utf16, length_utf16, ordinal, body_revision, deleted_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                          type = excluded.type,
+                          text = excluded.text,
+                          sort_index = excluded.sort_index,
+                          content_hash = excluded.content_hash,
+                          heading_path = excluded.heading_path,
+                          updated_at = excluded.updated_at,
+                          start_utf16 = excluded.start_utf16,
+                          length_utf16 = excluded.length_utf16,
+                          ordinal = excluded.ordinal,
+                          body_revision = excluded.body_revision,
+                          deleted_at = NULL
+                        """,
+                        arguments: [
+                            block.id, block.noteID, block.type.rawValue, block.text, block.sortIndex,
+                            block.contentHash, block.headingPath, VaultDate.string(block.createdAt),
+                            VaultDate.string(block.updatedAt), block.startUTF16, block.lengthUTF16,
+                            block.ordinal, block.bodyRevision, block.deletedAt.map(VaultDate.string)
+                        ]
+                    )
+                }
+            }
+        }
         return migrator
     }
 }

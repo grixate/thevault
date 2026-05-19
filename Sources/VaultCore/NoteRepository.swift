@@ -19,15 +19,23 @@ public final class NoteRepository: Sendable {
 
     public func upsert(_ note: Note) async throws {
         try await database.writer.write { db in
+            let existing = try Row.fetchOne(db, sql: "SELECT body_hash, body_revision FROM notes WHERE id = ?", arguments: [note.id])
+            let newHash = Hashing.sha256(note.body)
+            let oldHash = existing?["body_hash"] as String?
+            let oldRevision = (existing?["body_revision"] as Int?) ?? note.bodyRevision
+            let revision = oldHash == nil || oldHash == newHash ? oldRevision : oldRevision + 1
             try db.execute(
                 sql: """
-                INSERT INTO notes (id, title, body, space_id, pinned, archived, deleted_at, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO notes (id, title, body, body_hash, body_revision, space_id, pinned, pinned_at, archived, deleted_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   title = excluded.title,
                   body = excluded.body,
+                  body_hash = excluded.body_hash,
+                  body_revision = excluded.body_revision,
                   space_id = excluded.space_id,
                   pinned = excluded.pinned,
+                  pinned_at = excluded.pinned_at,
                   archived = excluded.archived,
                   deleted_at = excluded.deleted_at,
                   updated_at = excluded.updated_at
@@ -36,15 +44,21 @@ public final class NoteRepository: Sendable {
                     note.id,
                     note.title,
                     note.body,
+                    newHash,
+                    revision,
                     note.spaceID,
                     note.pinned,
+                    note.pinnedAt.map(VaultDate.string),
                     note.archived,
                     note.deletedAt.map(VaultDate.string),
                     VaultDate.string(note.createdAt),
                     VaultDate.string(note.updatedAt)
                 ]
             )
-            try self.replaceBlocks(for: note, db: db)
+            var storedNote = note
+            storedNote.bodyHash = newHash
+            storedNote.bodyRevision = revision
+            try self.replaceBlocks(for: storedNote, db: db)
         }
     }
 
@@ -104,8 +118,8 @@ public final class NoteRepository: Sendable {
     public func setPinned(noteID: String, pinned: Bool) async throws {
         try await database.writer.write { db in
             try db.execute(
-                sql: "UPDATE notes SET pinned = ?, updated_at = ? WHERE id = ?",
-                arguments: [pinned, VaultDate.string(Date()), noteID]
+                sql: "UPDATE notes SET pinned = ?, pinned_at = ?, updated_at = ? WHERE id = ?",
+                arguments: [pinned, pinned ? VaultDate.string(Date()) : nil, VaultDate.string(Date()), noteID]
             )
         }
     }
@@ -121,7 +135,7 @@ public final class NoteRepository: Sendable {
 
     public func blocks(noteID: String) async throws -> [Block] {
         try await database.writer.read { db in
-            try Row.fetchAll(db, sql: "SELECT * FROM blocks WHERE note_id = ? ORDER BY sort_index", arguments: [noteID])
+            try Row.fetchAll(db, sql: "SELECT * FROM blocks WHERE note_id = ? AND deleted_at IS NULL ORDER BY sort_index", arguments: [noteID])
                 .map(Self.block(from:))
         }
     }
@@ -165,7 +179,7 @@ public final class NoteRepository: Sendable {
     }
 
     private func replaceBlocks(for note: Note, db: Database) throws {
-        let existing = try Row.fetchAll(db, sql: "SELECT * FROM blocks WHERE note_id = ? ORDER BY sort_index", arguments: [note.id])
+        let existing = try Row.fetchAll(db, sql: "SELECT * FROM blocks WHERE note_id = ? AND deleted_at IS NULL ORDER BY sort_index", arguments: [note.id])
             .map(Self.block(from:))
         let newBlocks = parser.parse(note: note, existingBlocks: existing)
         let oldHashes = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0.contentHash) })
@@ -179,15 +193,23 @@ public final class NoteRepository: Sendable {
         for block in newBlocks {
             try db.execute(
                 sql: """
-                INSERT INTO blocks (id, note_id, type, text, sort_index, content_hash, heading_path, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO blocks (
+                  id, note_id, type, text, sort_index, content_hash, heading_path,
+                  created_at, updated_at, start_utf16, length_utf16, ordinal, body_revision, deleted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   type = excluded.type,
                   text = excluded.text,
                   sort_index = excluded.sort_index,
                   content_hash = excluded.content_hash,
                   heading_path = excluded.heading_path,
-                  updated_at = excluded.updated_at
+                  updated_at = excluded.updated_at,
+                  start_utf16 = excluded.start_utf16,
+                  length_utf16 = excluded.length_utf16,
+                  ordinal = excluded.ordinal,
+                  body_revision = excluded.body_revision,
+                  deleted_at = NULL
                 """,
                 arguments: [
                     block.id,
@@ -198,7 +220,12 @@ public final class NoteRepository: Sendable {
                     block.contentHash,
                     block.headingPath,
                     VaultDate.string(block.createdAt),
-                    VaultDate.string(block.updatedAt)
+                    VaultDate.string(block.updatedAt),
+                    block.startUTF16,
+                    block.lengthUTF16,
+                    block.ordinal,
+                    block.bodyRevision,
+                    block.deletedAt.map(VaultDate.string)
                 ]
             )
         }
@@ -222,7 +249,7 @@ public final class NoteRepository: Sendable {
                 arguments: [blockID]
             ) ?? 0
             if linkedObjectCount == 0 {
-                try db.execute(sql: "DELETE FROM blocks WHERE id = ?", arguments: [blockID])
+                try db.execute(sql: "UPDATE blocks SET deleted_at = ? WHERE id = ?", arguments: [VaultDate.string(Date()), blockID])
             }
         }
     }
@@ -232,8 +259,11 @@ public final class NoteRepository: Sendable {
             id: row["id"],
             title: row["title"],
             body: row["body"],
+            bodyHash: row["body_hash"],
+            bodyRevision: row["body_revision"],
             spaceID: row["space_id"],
             pinned: row["pinned"],
+            pinnedAt: (row["pinned_at"] as String?).map(VaultDate.date),
             archived: row["archived"],
             deletedAt: (row["deleted_at"] as String?).map(VaultDate.date),
             createdAt: VaultDate.date(row["created_at"]),
@@ -247,11 +277,16 @@ public final class NoteRepository: Sendable {
             noteID: row["note_id"],
             type: BlockType(rawValue: row["type"]) ?? .paragraph,
             text: row["text"],
+            startUTF16: row["start_utf16"],
+            lengthUTF16: row["length_utf16"],
             sortIndex: row["sort_index"],
+            ordinal: row["ordinal"],
+            bodyRevision: row["body_revision"],
             contentHash: row["content_hash"],
             headingPath: row["heading_path"],
             createdAt: VaultDate.date(row["created_at"]),
-            updatedAt: VaultDate.date(row["updated_at"])
+            updatedAt: VaultDate.date(row["updated_at"]),
+            deletedAt: (row["deleted_at"] as String?).map(VaultDate.date)
         )
     }
 }

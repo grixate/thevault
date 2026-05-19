@@ -46,9 +46,41 @@ struct TheVaultApp: App {
                 .keyboardShortcut("u", modifiers: .command)
 
                 Button("Toggle Checkbox") {
-                    MarkdownTextCommandCenter.shared.toggleCheckboxForCurrentLine()
+                    EditorCommandController.shared.toggleCheckboxForCurrentLine()
                 }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
+
+                Button("Heading 1") {
+                    EditorCommandController.shared.setHeading(level: 1)
+                }
+                .keyboardShortcut("1", modifiers: [.command, .option])
+
+                Button("Heading 2") {
+                    EditorCommandController.shared.setHeading(level: 2)
+                }
+                .keyboardShortcut("2", modifiers: [.command, .option])
+
+                Button("Heading 3") {
+                    EditorCommandController.shared.setHeading(level: 3)
+                }
+                .keyboardShortcut("3", modifiers: [.command, .option])
+
+                Button("Normal Paragraph") {
+                    EditorCommandController.shared.setNormalParagraph()
+                }
+                .keyboardShortcut("0", modifiers: [.command, .option])
+
+                Button("Bullet List") {
+                    EditorCommandController.shared.toggleBulletForCurrentLine()
+                }
+
+                Button("Quote") {
+                    EditorCommandController.shared.toggleQuoteForCurrentLine()
+                }
+
+                Button("Code Block") {
+                    EditorCommandController.shared.insertCodeBlock()
+                }
             }
 
             CommandMenu("Vault") {
@@ -72,9 +104,23 @@ struct TheVaultApp: App {
                 .keyboardShortcut("f", modifiers: [.command, .shift])
 
                 Button("Find in Note") {
-                    MarkdownTextCommandCenter.shared.findInNote()
+                    EditorCommandController.shared.findInNote()
                 }
                 .keyboardShortcut("f", modifiers: .command)
+
+                Button("Find Next") {
+                    EditorCommandController.shared.findNext()
+                }
+                .keyboardShortcut("g", modifiers: .command)
+
+                Button("Find Previous") {
+                    EditorCommandController.shared.findPrevious()
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+
+                Button("Copy Source Reference") {
+                    EditorCommandController.shared.copySourceReference()
+                }
 
                 Button("Command Palette") {
                     model.showCommandPalette = true
@@ -120,6 +166,13 @@ enum SidebarFilter: Hashable {
     case tag(String)
 }
 
+struct RewriteProposal: Identifiable {
+    let id = UUID()
+    var range: BlockRange
+    var original: String
+    var proposed: String
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var notes: [Note] = []
@@ -148,6 +201,11 @@ final class AppModel: ObservableObject {
     @Published var remoteAnswer = ""
     @Published var errorMessage: String?
     @Published var showLocalIntelligenceSetup = false
+    @Published var editorPreferences = EditorPreferences()
+    @Published var editorState = EditorState()
+    @Published var showVersionHistory = false
+    @Published var noteVersions: [NoteVersion] = []
+    @Published var rewriteProposal: RewriteProposal?
 
     private var database: VaultDatabase?
     private var notesRepository: NoteRepository?
@@ -159,11 +217,16 @@ final class AppModel: ObservableObject {
     private var vectorStore: SQLiteVectorStore?
     private var attachmentStore: AttachmentStore?
     private var providerRunStore: ProviderRunStore?
+    private var editorDraftStore: EditorDraftStore?
+    private var noteVersionStore: NoteVersionStore?
+    private var objectSourceSpanStore: ObjectSourceSpanStore?
     private let embedder = DeterministicEmbeddingService()
     private let keychain = KeychainStore()
     private let jobQueue = BackgroundJobQueue()
     private let helperController = HelperProcessController()
     private var saveTask: Task<Void, Never>?
+    private var draftSnapshotTask: Task<Void, Never>?
+    private var selectedBlocks: [Block] = []
 
     var selectedNote: Note? {
         notes.first { $0.id == selectedNoteID }
@@ -184,6 +247,9 @@ final class AppModel: ObservableObject {
             self.settingsStore = SettingsStore(database: database)
             self.attachmentStore = try AttachmentStore.live(database: database)
             self.providerRunStore = ProviderRunStore(database: database)
+            self.editorDraftStore = EditorDraftStore(database: database)
+            self.noteVersionStore = NoteVersionStore(database: database)
+            self.objectSourceSpanStore = ObjectSourceSpanStore(database: database)
             await loadSettings()
             showLocalIntelligenceSetup = !localSettings.setupCompleted
             await reloadSpaces()
@@ -205,6 +271,11 @@ final class AppModel: ObservableObject {
                 forKey: "local_intelligence",
                 default: LocalIntelligenceSettings()
             )
+            editorPreferences = try await settingsStore.value(
+                EditorPreferences.self,
+                forKey: "editor_preferences",
+                default: EditorPreferences()
+            )
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -214,6 +285,7 @@ final class AppModel: ObservableObject {
         guard let settingsStore else { return }
         do {
             try await settingsStore.set(localSettings, forKey: "local_intelligence")
+            try await settingsStore.set(editorPreferences, forKey: "editor_preferences")
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -255,6 +327,8 @@ final class AppModel: ObservableObject {
             if selectFirstIfNeeded, selectedNoteID == nil {
                 selectedNoteID = notes.first?.id
                 loadSelectedDraft()
+                await recoverDraftIfNeeded()
+                await loadSelectedBlocks()
                 await loadObjects()
                 await loadAttachments()
                 await loadNoteTags()
@@ -272,6 +346,7 @@ final class AppModel: ObservableObject {
         draftBody = ""
         objects = []
         attachments = []
+        selectedBlocks = []
         noteTags = []
         tagDraft = ""
         Task { await reloadNotes(selectFirstIfNeeded: true) }
@@ -293,6 +368,8 @@ final class AppModel: ObservableObject {
         selectedNoteID = noteID
         loadSelectedDraft()
         Task {
+            await recoverDraftIfNeeded()
+            await loadSelectedBlocks()
             await loadObjects()
             await loadAttachments()
             await loadNoteTags()
@@ -354,10 +431,14 @@ final class AppModel: ObservableObject {
     func softDeleteSelectedNote() async {
         guard let selectedNoteID, let notesRepository else { return }
         do {
+            if let selectedNote {
+                try await noteVersionStore?.createSnapshot(note: selectedNote, reason: "before_delete")
+            }
             try await notesRepository.softDelete(noteID: selectedNoteID)
             self.selectedNoteID = nil
             draftTitle = ""
             draftBody = ""
+            selectedBlocks = []
             await reloadNotes(selectFirstIfNeeded: true)
         } catch {
             errorMessage = error.localizedDescription
@@ -401,6 +482,11 @@ final class AppModel: ObservableObject {
         if let title { draftTitle = title }
         if let body { draftBody = body }
         scheduleSave()
+        scheduleDraftSnapshot()
+    }
+
+    func updateEditorSelection(_ state: EditorState) {
+        editorState = state
     }
 
     func runSearch() async {
@@ -436,7 +522,137 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func loadSelectedBlocks() async {
+        guard let selectedNoteID, let notesRepository else {
+            selectedBlocks = []
+            return
+        }
+        do {
+            selectedBlocks = try await notesRepository.blocks(noteID: selectedNoteID)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func sourceReference(for range: BlockRange) -> String? {
+        guard let selectedNoteID else { return nil }
+        let block = selectedBlocks.first { block in
+            range.startUTF16 >= block.startUTF16 && range.startUTF16 <= block.startUTF16 + max(block.lengthUTF16, 1)
+        }
+        guard let block else { return nil }
+        return "vault://note/\(selectedNoteID)?block=\(block.id)&range=\(range.startUTF16),\(range.lengthUTF16)"
+    }
+
+    func recoverDraftIfNeeded() async {
+        guard let selectedNoteID,
+              let draft = try? await editorDraftStore?.draft(noteID: selectedNoteID),
+              let note = selectedNote,
+              draft.bodyHash != note.bodyHash,
+              draft.updatedAt > note.updatedAt,
+              draft.recoveredAt == nil else { return }
+        draftTitle = draft.title
+        draftBody = draft.body
+        try? await editorDraftStore?.markRecovered(noteID: selectedNoteID)
+        errorMessage = "Recovered unsaved draft for \(note.displayTitle)."
+    }
+
+    func highlightSource(for object: VaultObject) async {
+        try? await Task.sleep(nanoseconds: 220_000_000)
+        if selectedBlocks.isEmpty {
+            await loadSelectedBlocks()
+        }
+        if let span = try? await objectSourceSpanStore?.span(objectID: object.id) {
+            EditorCommandController.shared.highlight(SourceHighlight(range: span.range))
+            return
+        }
+        guard let block = selectedBlocks.first(where: { $0.id == object.sourceBlockID }) else { return }
+        if let span = objectSourceSpanStore?.validatedSpan(object: object, block: block) {
+            try? await objectSourceSpanStore?.upsert(span)
+            EditorCommandController.shared.highlight(SourceHighlight(range: span.range))
+        } else if let local = TextRange.utf16Range(of: object.sourceQuote, in: draftBody) {
+            EditorCommandController.shared.highlight(SourceHighlight(range: local))
+        }
+    }
+
+    func loadNoteVersions() async {
+        guard let selectedNoteID else {
+            noteVersions = []
+            return
+        }
+        do {
+            noteVersions = try await noteVersionStore?.versions(noteID: selectedNoteID, limit: 30) ?? []
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func createManualSnapshot() async {
+        flushDraftNow()
+        guard var note = selectedNote else { return }
+        note.title = draftTitle
+        note.body = draftBody
+        note.bodyHash = Hashing.sha256(draftBody)
+        do {
+            try await noteVersionStore?.createSnapshot(note: note, reason: "manual_snapshot")
+            await loadNoteVersions()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func restoreVersion(_ version: NoteVersion) async {
+        guard let selectedNoteID, let notesRepository else { return }
+        flushDraftNow()
+        do {
+            if var current = selectedNote {
+                current.title = draftTitle
+                current.body = draftBody
+                try await noteVersionStore?.createSnapshot(note: current, reason: "before_restore")
+            }
+            var note = try await notesRepository.note(id: selectedNoteID) ?? Note(id: selectedNoteID, title: version.title, body: version.body)
+            note.title = version.title
+            note.body = version.body
+            note.updatedAt = Date()
+            try await notesRepository.upsert(note)
+            await reloadNotes()
+            loadSelectedDraft()
+            await loadSelectedBlocks()
+            await loadNoteVersions()
+            showVersionHistory = false
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func prepareRewriteSelectedText() {
+        guard let range = EditorCommandController.shared.selectedRange,
+              range.lengthUTF16 > 0 else {
+            errorMessage = "Select text before preparing a rewrite."
+            return
+        }
+        let selected = EditorCommandController.shared.selectedText
+        guard !selected.isEmpty else {
+            errorMessage = "Select text before preparing a rewrite."
+            return
+        }
+        rewriteProposal = RewriteProposal(range: range, original: selected, proposed: selected)
+    }
+
+    func acceptRewriteProposal() async {
+        guard let proposal = rewriteProposal else { return }
+        if var current = selectedNote {
+            current.title = draftTitle
+            current.body = EditorCommandController.shared.currentText ?? draftBody
+            try? await noteVersionStore?.createSnapshot(note: current, reason: "before_ai_apply")
+        }
+        EditorCommandController.shared.replace(range: proposal.range, with: proposal.proposed)
+        draftBody = EditorCommandController.shared.currentText ?? draftBody
+        updateDraft(body: draftBody)
+        rewriteProposal = nil
+    }
+
     func analyzeSelectedNote() async {
+        flushDraftNow()
         guard let selectedNoteID,
               let note = selectedNote,
               let notesRepository,
@@ -458,6 +674,9 @@ final class AppModel: ObservableObject {
                     ) {
                     case .accept(let object):
                         try await objectStore.create(object, sourceInputJSON: block.text)
+                        if let span = objectSourceSpanStore?.validatedSpan(object: object, block: block) {
+                            try await objectSourceSpanStore?.upsert(span)
+                        }
                         await jobQueue.enqueue(.init(kind: .extractObjects, ownerID: block.id))
                     case .reject:
                         continue
@@ -503,6 +722,7 @@ final class AppModel: ObservableObject {
     func openSource(for object: VaultObject) {
         select(noteID: object.sourceNoteID)
         showIntelligenceTray = false
+        Task { await highlightSource(for: object) }
     }
 
     func startHelper() async {
@@ -578,14 +798,18 @@ final class AppModel: ObservableObject {
     }
 
     func askCurrentNote(provider descriptor: ProviderDescriptor) async {
+        flushDraftNow()
         guard let selectedNote else { return }
+        var currentNote = selectedNote
+        currentNote.title = draftTitle
+        currentNote.body = draftBody
         do {
             let prompt = """
             Answer briefly using only this note as context.
 
-            Title: \(selectedNote.displayTitle)
+            Title: \(currentNote.displayTitle)
 
-            \(selectedNote.body)
+            \(currentNote.body)
             """
             let router = await makeProviderRouter()
             let response = try await router.generate(
@@ -617,7 +841,10 @@ final class AppModel: ObservableObject {
     }
 
     func exportSelectedNote() async {
-        guard let selectedNote else { return }
+        flushDraftNow()
+        guard var selectedNote else { return }
+        selectedNote.title = draftTitle
+        selectedNote.body = draftBody
         let markdown = MarkdownExporter().markdown(for: selectedNote)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
@@ -686,7 +913,7 @@ final class AppModel: ObservableObject {
             let data = try Data(contentsOf: url)
             let mimeType = mimeTypeForURL(url)
             let attachment = try await attachmentStore.save(data: data, filename: url.lastPathComponent, mimeType: mimeType, noteID: selectedNoteID)
-            draftBody += "\n\n![\(attachment.filename)](vault-attachment://\(attachment.id))"
+            draftBody += "\n\n![[attachment:\(attachment.id)]]"
             updateDraft(body: draftBody)
             await loadAttachments()
         } catch {
@@ -698,7 +925,26 @@ final class AppModel: ObservableObject {
         guard let selectedNoteID, let attachmentStore else { return }
         do {
             let attachment = try await attachmentStore.save(data: data, filename: filename, mimeType: mimeType, noteID: selectedNoteID)
-            draftBody += "\n\n![\(attachment.filename)](vault-attachment://\(attachment.id))"
+            draftBody += "\n\n![[attachment:\(attachment.id)]]"
+            updateDraft(body: draftBody)
+            await loadAttachments()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func attachDroppedFile(_ url: URL) async {
+        guard let selectedNoteID, let attachmentStore else { return }
+        do {
+            if url.pathExtension.lowercased() == "md" || url.pathExtension.lowercased() == "txt" {
+                let text = try String(contentsOf: url, encoding: .utf8)
+                draftBody += draftBody.isEmpty ? text : "\n\n\(text)"
+                updateDraft(body: draftBody)
+                return
+            }
+            let data = try Data(contentsOf: url)
+            let attachment = try await attachmentStore.save(data: data, filename: url.lastPathComponent, mimeType: mimeTypeForURL(url), noteID: selectedNoteID)
+            draftBody += "\n\n![[attachment:\(attachment.id)]]"
             updateDraft(body: draftBody)
             await loadAttachments()
         } catch {
@@ -792,6 +1038,7 @@ final class AppModel: ObservableObject {
             attachments = []
             noteTags = []
             tagDraft = ""
+            selectedBlocks = []
             return
         }
         draftTitle = note.title
@@ -799,6 +1046,7 @@ final class AppModel: ObservableObject {
     }
 
     private func scheduleSave() {
+        VaultLog.editor.debug("autosave_scheduled")
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: NoteConstants.autosaveDebounceNanoseconds)
@@ -806,9 +1054,30 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func scheduleDraftSnapshot() {
+        draftSnapshotTask?.cancel()
+        draftSnapshotTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await self?.saveEditorDraftSnapshot()
+        }
+    }
+
     private func flushDraftNow() {
+        if let currentText = EditorCommandController.shared.currentText {
+            draftBody = currentText
+        }
         saveTask?.cancel()
         Task { await saveDraft() }
+    }
+
+    private func saveEditorDraftSnapshot() async {
+        guard let selectedNoteID, let selectedNote else { return }
+        do {
+            let revision = selectedNote.bodyRevision
+            try await editorDraftStore?.save(EditorDraft(noteID: selectedNoteID, title: draftTitle, body: draftBody, bodyRevision: revision))
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func saveDraft() async {
@@ -821,11 +1090,15 @@ final class AppModel: ObservableObject {
         note.updatedAt = Date()
         notes[index] = note
         do {
+            VaultLog.editor.debug("autosave_committed")
             try await notesRepository.upsert(note)
-            await jobQueue.enqueue(.init(kind: .indexBlocks, ownerID: note.id))
-            if localSettings.semanticSearchEnabled {
-                try await indexEmbeddings(for: note)
+            if let stored = try await notesRepository.note(id: note.id),
+               let storedIndex = notes.firstIndex(where: { $0.id == stored.id }) {
+                notes[storedIndex] = stored
             }
+            try await editorDraftStore?.save(EditorDraft(noteID: selectedNoteID, title: draftTitle, body: draftBody, bodyRevision: notes[index].bodyRevision))
+            await loadSelectedBlocks()
+            await jobQueue.enqueue(.init(kind: .indexBlocks, ownerID: note.id))
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -962,6 +1235,16 @@ struct VaultRootView: View {
             LocalIntelligenceSetupView()
                 .environmentObject(model)
                 .frame(width: 560, height: 430)
+        }
+        .sheet(isPresented: $model.showVersionHistory) {
+            NoteVersionHistoryView()
+                .environmentObject(model)
+                .frame(width: 620, height: 520)
+        }
+        .sheet(item: $model.rewriteProposal) { proposal in
+            RewriteProposalView(proposal: proposal)
+                .environmentObject(model)
+                .frame(width: 640, height: 520)
         }
         .alert("The Vault", isPresented: Binding(
             get: { model.errorMessage != nil },
@@ -1116,6 +1399,10 @@ struct NoteListView: View {
             let mimeType = notification.userInfo?["mimeType"] as? String ?? "image/png"
             Task { await model.attachPastedImage(data: data, filename: filename, mimeType: mimeType) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .vaultTextViewDidDropFile)) { notification in
+            guard let url = notification.userInfo?["url"] as? URL else { return }
+            Task { await model.attachDroppedFile(url) }
+        }
     }
 }
 
@@ -1162,13 +1449,7 @@ struct EditorPane: View {
                 ContentUnavailableView("Create your first note", systemImage: "square.and.pencil")
             } else {
                 HStack(spacing: 12) {
-                    TextField("Title", text: Binding(
-                        get: { model.draftTitle },
-                        set: { model.updateDraft(title: $0) }
-                    ))
-                    .font(.system(size: 28, weight: .semibold))
-                    .textFieldStyle(.plain)
-
+                    Spacer()
                     Button {
                         Task { await model.setPinnedSelectedNote(!(model.selectedNote?.pinned ?? false)) }
                     } label: {
@@ -1182,10 +1463,20 @@ struct EditorPane: View {
                         Image(systemName: "sparkle.magnifyingglass")
                     }
                     .buttonStyle(.borderless)
+
+                    Button {
+                        Task {
+                            await model.loadNoteVersions()
+                            model.showVersionHistory = true
+                        }
+                    } label: {
+                        Image(systemName: "clock.arrow.circlepath")
+                    }
+                    .buttonStyle(.borderless)
                 }
                 .padding(.horizontal, 32)
-                .padding(.top, 26)
-                .padding(.bottom, 8)
+                .padding(.top, 14)
+                .padding(.bottom, 4)
 
                 HStack(spacing: 8) {
                     TextField("Tags", text: $model.tagDraft)
@@ -1209,10 +1500,20 @@ struct EditorPane: View {
                         .padding(.bottom, 8)
                 }
 
-                VaultTextView(text: Binding(
-                    get: { model.draftBody },
-                    set: { model.updateDraft(body: $0) }
-                ))
+                EditorContainerView(
+                    noteID: model.selectedNoteID,
+                    title: Binding(
+                        get: { model.draftTitle },
+                        set: { model.updateDraft(title: $0) }
+                    ),
+                    body: model.draftBody,
+                    preferences: model.editorPreferences,
+                    noteTitles: model.notes.map(\.displayTitle),
+                    sourceReferenceProvider: { model.sourceReference(for: $0) },
+                    onTitleChanged: { model.updateDraft(title: $0) },
+                    onBodyChanged: { model.updateDraft(body: $0) },
+                    onSelectionChanged: { model.updateEditorSelection($0) }
+                )
             }
         }
         .toolbar {
@@ -1289,6 +1590,25 @@ struct IntelligenceTray: View {
             } label: {
                 Label("Ask Current Note", systemImage: "text.bubble")
             }
+            .disabled(model.selectedNoteID == nil)
+
+            Button {
+                model.prepareRewriteSelectedText()
+            } label: {
+                Label("Rewrite Selected Text", systemImage: "text.quote")
+            }
+            .buttonStyle(.bordered)
+            .disabled((model.editorState.selectedRange?.lengthUTF16 ?? 0) == 0)
+
+            Button {
+                Task {
+                    await model.loadNoteVersions()
+                    model.showVersionHistory = true
+                }
+            } label: {
+                Label("Note History", systemImage: "clock.arrow.circlepath")
+            }
+            .buttonStyle(.bordered)
             .disabled(model.selectedNoteID == nil)
 
             if !model.remoteAnswer.isEmpty {
@@ -1437,6 +1757,127 @@ struct ObjectEditView: View {
     }
 }
 
+struct NoteVersionHistoryView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Note History")
+                    .font(.headline)
+                Spacer()
+                Button("Snapshot") {
+                    Task { await model.createManualSnapshot() }
+                }
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+            }
+
+            if model.noteVersions.isEmpty {
+                ContentUnavailableView("No snapshots yet", systemImage: "clock")
+            } else {
+                List(model.noteVersions) { version in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(version.reason.replacingOccurrences(of: "_", with: " ").capitalized)
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text(version.createdAt, style: .relative)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(version.title.isEmpty ? "Untitled" : version.title)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(version.body.replacingOccurrences(of: "\n", with: " "))
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(3)
+                        HStack {
+                            Spacer()
+                            Button("Restore") {
+                                Task {
+                                    await model.restoreVersion(version)
+                                    dismiss()
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+        }
+        .padding()
+        .task {
+            await model.loadNoteVersions()
+        }
+    }
+}
+
+struct RewriteProposalView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var proposed: String
+    let proposal: RewriteProposal
+
+    init(proposal: RewriteProposal) {
+        self.proposal = proposal
+        self._proposed = State(initialValue: proposal.proposed)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Rewrite Proposal")
+                .font(.headline)
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading) {
+                    Text("Original")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ScrollView {
+                        Text(proposal.original)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding(10)
+                    }
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                }
+                VStack(alignment: .leading) {
+                    Text("Proposed")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextEditor(text: $proposed)
+                        .font(.body)
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            HStack {
+                Button("Cancel") {
+                    model.rewriteProposal = nil
+                    dismiss()
+                }
+                Spacer()
+                Button("Accept Replacement") {
+                    model.rewriteProposal?.proposed = proposed
+                    Task { await model.acceptRewriteProposal() }
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+    }
+}
+
 struct CommandPaletteView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -1451,11 +1892,29 @@ struct CommandPaletteView: View {
                 .padding([.top, .horizontal])
 
             List {
+            Button {
+                Task { await model.createNote() }
+                dismiss()
+            } label: {
+                Label("New Note", systemImage: "square.and.pencil")
+            }
+
                 Button {
-                    Task { await model.createNote() }
+                    model.prepareRewriteSelectedText()
                     dismiss()
                 } label: {
-                    Label("New Note", systemImage: "square.and.pencil")
+                    Label("Rewrite Selected Text", systemImage: "text.quote")
+                }
+                .disabled((model.editorState.selectedRange?.lengthUTF16 ?? 0) == 0)
+
+                Button {
+                    Task {
+                        await model.loadNoteVersions()
+                        model.showVersionHistory = true
+                    }
+                    dismiss()
+                } label: {
+                    Label("Note History", systemImage: "clock.arrow.circlepath")
                 }
 
                 Button {
@@ -1592,6 +2051,10 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
+            EditorSettingsView()
+                .tabItem {
+                    Label("Editor", systemImage: "text.cursor")
+                }
             LocalIntelligenceSettingsView()
                 .tabItem {
                     Label("Local Intelligence", systemImage: "cpu")
@@ -1602,6 +2065,76 @@ struct SettingsView: View {
                 }
         }
         .padding()
+    }
+}
+
+struct EditorSettingsView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        Form {
+            Section("Writing Surface") {
+                Slider(value: Binding(
+                    get: { model.editorPreferences.fontSize },
+                    set: {
+                        model.editorPreferences.fontSize = $0
+                        Task { await model.saveSettings() }
+                    }
+                ), in: 13...22, step: 1) {
+                    Text("Font Size")
+                }
+                LabeledContent("Font Size", value: "\(Int(model.editorPreferences.fontSize)) pt")
+
+                Picker("Editor Width", selection: Binding(
+                    get: { model.editorPreferences.lineWidth },
+                    set: {
+                        model.editorPreferences.lineWidth = $0
+                        Task { await model.saveSettings() }
+                    }
+                )) {
+                    Text("Narrow").tag(680.0)
+                    Text("Comfortable").tag(740.0)
+                    Text("Wide").tag(860.0)
+                }
+
+                Picker("Density", selection: Binding(
+                    get: { model.editorPreferences.lineHeightMultiple },
+                    set: {
+                        model.editorPreferences.lineHeightMultiple = $0
+                        Task { await model.saveSettings() }
+                    }
+                )) {
+                    Text("Compact").tag(1.12)
+                    Text("Comfortable").tag(1.25)
+                    Text("Spacious").tag(1.4)
+                }
+            }
+
+            Section("Native Text") {
+                Toggle("Spellcheck", isOn: Binding(
+                    get: { model.editorPreferences.spellcheckEnabled },
+                    set: {
+                        model.editorPreferences.spellcheckEnabled = $0
+                        Task { await model.saveSettings() }
+                    }
+                ))
+                Toggle("Smart Quotes", isOn: Binding(
+                    get: { model.editorPreferences.smartQuotesEnabled },
+                    set: {
+                        model.editorPreferences.smartQuotesEnabled = $0
+                        Task { await model.saveSettings() }
+                    }
+                ))
+                Toggle("Smart Dashes", isOn: Binding(
+                    get: { model.editorPreferences.smartDashesEnabled },
+                    set: {
+                        model.editorPreferences.smartDashesEnabled = $0
+                        Task { await model.saveSettings() }
+                    }
+                ))
+                LabeledContent("Text System", value: model.editorPreferences.textKitMode == .textKit1 ? "TextKit 1" : "TextKit 2 Experimental")
+            }
+        }
     }
 }
 
