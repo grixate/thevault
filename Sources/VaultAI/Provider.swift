@@ -8,6 +8,12 @@ public struct ModelCapabilities: Codable, Equatable, Sendable {
     public var supportsStreaming: Bool
     public var supportsToolUse: Bool
     public var supportsOffline: Bool
+    public var supportsVision: Bool
+    public var supportsAudio: Bool
+    public var supportsReasoning: Bool
+    public var supportsStoreFalse: Bool
+    public var supportsJsonSchema: Bool
+    public var supportsStrictTools: Bool
     public var maxContextTokens: Int?
 
     public init(
@@ -17,6 +23,12 @@ public struct ModelCapabilities: Codable, Equatable, Sendable {
         supportsStreaming: Bool,
         supportsToolUse: Bool,
         supportsOffline: Bool,
+        supportsVision: Bool = false,
+        supportsAudio: Bool = false,
+        supportsReasoning: Bool = false,
+        supportsStoreFalse: Bool = false,
+        supportsJsonSchema: Bool = false,
+        supportsStrictTools: Bool = false,
         maxContextTokens: Int? = nil
     ) {
         self.supportsGeneration = supportsGeneration
@@ -25,7 +37,27 @@ public struct ModelCapabilities: Codable, Equatable, Sendable {
         self.supportsStreaming = supportsStreaming
         self.supportsToolUse = supportsToolUse
         self.supportsOffline = supportsOffline
+        self.supportsVision = supportsVision
+        self.supportsAudio = supportsAudio
+        self.supportsReasoning = supportsReasoning
+        self.supportsStoreFalse = supportsStoreFalse
+        self.supportsJsonSchema = supportsJsonSchema
+        self.supportsStrictTools = supportsStrictTools
         self.maxContextTokens = maxContextTokens
+    }
+}
+
+public struct ProviderModel: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var displayName: String
+    public var capabilities: ModelCapabilities
+    public var costHint: String?
+
+    public init(id: String, displayName: String, capabilities: ModelCapabilities, costHint: String? = nil) {
+        self.id = id
+        self.displayName = displayName
+        self.capabilities = capabilities
+        self.costHint = costHint
     }
 }
 
@@ -33,11 +65,27 @@ public struct GenerationRequest: Codable, Equatable, Sendable {
     public var model: String
     public var prompt: String
     public var contextPreview: String?
+    public var sourceTitles: [String]
+    public var objectTitles: [String]
+    public var estimatedTokens: Int?
+    public var includesSensitiveContent: Bool
 
-    public init(model: String, prompt: String, contextPreview: String? = nil) {
+    public init(
+        model: String,
+        prompt: String,
+        contextPreview: String? = nil,
+        sourceTitles: [String] = [],
+        objectTitles: [String] = [],
+        estimatedTokens: Int? = nil,
+        includesSensitiveContent: Bool = false
+    ) {
         self.model = model
         self.prompt = prompt
         self.contextPreview = contextPreview
+        self.sourceTitles = sourceTitles
+        self.objectTitles = objectTitles
+        self.estimatedTokens = estimatedTokens
+        self.includesSensitiveContent = includesSensitiveContent
     }
 }
 
@@ -47,13 +95,31 @@ public struct StructuredGenerationRequest: Codable, Equatable, Sendable {
     public var schemaName: String
     public var jsonSchema: String
     public var contextPreview: String?
+    public var sourceTitles: [String]
+    public var objectTitles: [String]
+    public var estimatedTokens: Int?
+    public var includesSensitiveContent: Bool
 
-    public init(model: String, prompt: String, schemaName: String, jsonSchema: String, contextPreview: String? = nil) {
+    public init(
+        model: String,
+        prompt: String,
+        schemaName: String,
+        jsonSchema: String,
+        contextPreview: String? = nil,
+        sourceTitles: [String] = [],
+        objectTitles: [String] = [],
+        estimatedTokens: Int? = nil,
+        includesSensitiveContent: Bool = false
+    ) {
         self.model = model
         self.prompt = prompt
         self.schemaName = schemaName
         self.jsonSchema = jsonSchema
         self.contextPreview = contextPreview
+        self.sourceTitles = sourceTitles
+        self.objectTitles = objectTitles
+        self.estimatedTokens = estimatedTokens
+        self.includesSensitiveContent = includesSensitiveContent
     }
 }
 
@@ -110,6 +176,7 @@ public protocol ModelProvider: Sendable {
     var displayName: String { get }
     var capabilities: ModelCapabilities { get }
 
+    func listModels() async throws -> [ProviderModel]
     func generate(_ request: GenerationRequest) async throws -> GenerationResponse
     func generateStructured(_ request: StructuredGenerationRequest) async throws -> StructuredGenerationResponse
     func embed(_ request: EmbeddingRequest) async throws -> EmbeddingResponse
@@ -179,7 +246,11 @@ public extension ModelCapabilities {
         supportsEmbeddings: true,
         supportsStreaming: true,
         supportsToolUse: true,
-        supportsOffline: false
+        supportsOffline: false,
+        supportsReasoning: true,
+        supportsStoreFalse: true,
+        supportsJsonSchema: true,
+        supportsStrictTools: true
     )
 
     static let remoteGeneration = ModelCapabilities(
@@ -188,6 +259,8 @@ public extension ModelCapabilities {
         supportsEmbeddings: false,
         supportsStreaming: true,
         supportsToolUse: true,
-        supportsOffline: false
+        supportsOffline: false,
+        supportsReasoning: true,
+        supportsStrictTools: true
     )
 }

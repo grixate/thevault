@@ -20,7 +20,11 @@ func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
     }
 }
 
-if CommandLine.arguments.contains("--performance") {
+if let fixtureIndex = CommandLine.arguments.firstIndex(of: "--generate-fixtures") {
+    let output = CommandLine.arguments.dropFirst(fixtureIndex + 1).first.map(URL.init(fileURLWithPath:))
+        ?? FileManager.default.temporaryDirectory.appendingPathComponent("TheVaultFixtures", isDirectory: true)
+    try await generateFixtureVaults(at: output)
+} else if CommandLine.arguments.contains("--performance") {
     try await runEditorPerformanceSmoke()
 } else {
     try testMigrationsCreateRequiredTables()
@@ -34,6 +38,7 @@ if CommandLine.arguments.contains("--performance") {
     try await testSpacesAndRestoreFlow()
     try await testTagsAssignAndFilterNotes()
     try await testProviderRouterLogsCancelledRemotePreview()
+    try await testSensitiveContextCannotBypassLocalOnly()
     try testObjectExtractionPayloadDecodesSnakeCase()
     try testFallbackTitleRules()
     try await testEditorFoundationMigrationAndDraftRecovery()
@@ -41,6 +46,17 @@ if CommandLine.arguments.contains("--performance") {
     try testUTF16RangesRoundTripMixedText()
     try await testObjectSourceSpanValidation()
     try await testNoteVersionSnapshotsPersist()
+    try await testUISettingsPersist()
+    try await testProviderRunHistoryCanBeCleared()
+    try await testProviderSettingsPersist()
+    try await testObjectSearchReturnsSourceBackedObjects()
+    try await testAIJobStoreLifecycle()
+    try await testCompilerRunStoreRecordsRuns()
+    try testLocalModelRegistryLoadsPackManifest()
+    try await testObjectCorrectionExportRedactsSourceText()
+    try await testFixtureGeneratorCreatesSearchableVault()
+    try await testRetrievalContextPackageRedactsSensitiveMetadata()
+    try testAppDataLocationsAndDiagnosticsAreRedacted()
     print("TheVaultTestHarness: all checks passed")
 }
 
@@ -55,6 +71,11 @@ func testMigrationsCreateRequiredTables() throws {
         try expect(tables.contains("object_events"), "object_events table missing")
         try expect(tables.contains("provider_runs"), "provider_runs table missing")
         try expect(tables.contains("attachments"), "attachments table missing")
+        try expect(tables.contains("ai_jobs"), "ai_jobs table missing")
+        try expect(tables.contains("provider_configs"), "provider_configs table missing")
+        try expect(tables.contains("embedding_models"), "embedding_models table missing")
+        try expect(tables.contains("compiler_runs"), "compiler_runs table missing")
+        try expect(tables.contains("note_snapshots"), "note_snapshots table missing")
 }
 
 func testNotesPersistAndSearchThroughFTS() async throws {
@@ -213,8 +234,21 @@ func testProviderRouterLogsCancelledRemotePreview() async throws {
     } catch ProviderError.unsupportedOperation {
         let logged = try await runs.recentRuns()
         try expect(logged.first?.status == "cancelled", "cancelled provider run was not logged")
-        try expect(logged.first?.inputPreview == "secret note context", "provider run did not keep context preview")
+        try expect(logged.first?.inputPreview?.contains("Context redacted") == true, "provider run did not redact context preview")
     }
+}
+
+func testSensitiveContextCannotBypassLocalOnly() async throws {
+    let provider = ProviderRegistry.descriptors.first { $0.id == "openai" }!
+    let gate = RemotePrivacyGate(mode: .localOnly, confirmer: AllowingConfirmer())
+    let allowed = await gate.canSend(
+        provider: provider,
+        model: "gpt",
+        operation: "answer",
+        contextPreview: "sensitive",
+        includesSensitiveContent: true
+    )
+    try expect(!allowed, "sensitive context bypassed Local Only mode")
 }
 
 func testTagsAssignAndFilterNotes() async throws {
@@ -338,6 +372,200 @@ func testNoteVersionSnapshotsPersist() async throws {
     try expect(fetched.first?.reason == "manual_snapshot", "note version reason did not persist")
 }
 
+func testUISettingsPersist() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let settings = SettingsStore(database: db)
+    let expected = VaultUISettings(
+        appearanceMode: .dark,
+        accentChoice: .blue,
+        editorLineWidth: 860,
+        sidebarDensity: 0.9,
+        showWordCount: true,
+        focusModeEnabled: true
+    )
+    try await settings.set(expected, forKey: "ui_preferences")
+    let fetched = try await settings.value(VaultUISettings.self, forKey: "ui_preferences", default: VaultUISettings())
+    try expect(fetched == expected, "UI settings did not persist")
+}
+
+func testProviderRunHistoryCanBeCleared() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let runs = ProviderRunStore(database: db)
+    try await runs.record(ProviderRun(
+        providerID: "openai",
+        modelID: "gpt-test",
+        operation: "generate",
+        inputHash: "hash",
+        inputPreview: "context",
+        status: "cancelled"
+    ))
+    let recorded = try await runs.recentRuns()
+    try expect(recorded.count == 1, "provider run was not recorded")
+    try await runs.clearRuns()
+    let cleared = try await runs.recentRuns()
+    try expect(cleared.isEmpty, "provider runs were not cleared")
+}
+
+func testProviderSettingsPersist() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let settings = SettingsStore(database: db)
+    let provider = VaultProviderConfiguration(
+        providerID: "custom_openai_compatible",
+        enabled: true,
+        baseURL: "https://example.test/v1",
+        defaultModel: "custom-model"
+    )
+    let expected = VaultProviderSettings(configurations: [provider.providerID: provider])
+    try await settings.set(expected, forKey: "provider_preferences")
+    let fetched = try await settings.value(VaultProviderSettings.self, forKey: "provider_preferences", default: VaultProviderSettings())
+    try expect(fetched == expected, "provider settings did not persist")
+}
+
+func testObjectSearchReturnsSourceBackedObjects() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let repo = NoteRepository(database: db)
+    let store = ObjectStore(database: db)
+    let note = try await repo.createNote(title: "Decision log", body: "Decision: The Vault should stay calm.")
+    let block = try await repo.blocks(noteID: note.id).first { $0.type == .paragraph }.unwrap("source block missing")
+    try await store.create(VaultObject(
+        type: .decision,
+        title: "Stay calm",
+        summary: "The interface should stay calm.",
+        sourceNoteID: note.id,
+        sourceBlockID: block.id,
+        sourceQuote: block.text,
+        confidence: 0.92,
+        status: .accepted,
+        createdByProvider: "local",
+        createdByModel: "mock",
+        promptVersion: "object_extractor_v1",
+        sourceContentHash: block.contentHash
+    ))
+    let results = try await store.searchObjects(query: "calm")
+    try expect(results.contains { $0.kind == .object && $0.title.contains("Decision") }, "object search did not return accepted object")
+}
+
+func testAIJobStoreLifecycle() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let jobs = AIJobStore(database: db)
+    let job = try await jobs.enqueue(kind: "embed_blocks", ownerID: "note_1")
+    try await jobs.update(jobID: job.id, status: "running", progress: 0.5)
+    var pending = try await jobs.pending()
+    try expect(pending.first?.status == "running", "AI job status did not update")
+    try await jobs.cancel(jobID: job.id)
+    pending = try await jobs.pending()
+    try expect(pending.isEmpty, "cancelled AI job still appeared as pending")
+}
+
+func testCompilerRunStoreRecordsRuns() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let repo = NoteRepository(database: db)
+    let runs = CompilerRunStore(database: db)
+    let note = try await repo.createNote(title: "Compiler", body: "Decision: Track compiler runs.")
+    let block = try await repo.blocks(noteID: note.id).first { $0.type == .paragraph }.unwrap("compiler source block missing")
+    let run = CompilerRun(
+        noteID: note.id,
+        blockID: block.id,
+        providerID: "local_helper",
+        modelID: "object-pack",
+        status: "completed",
+        inputHash: "hash",
+        outputJSON: #"{"objects":[]}"#,
+        durationMilliseconds: 12
+    )
+    try await runs.record(run)
+    let fetched = try await runs.recentRuns(noteID: note.id)
+    try expect(fetched.first?.id == run.id, "compiler run was not recorded")
+    try expect(fetched.first?.outputJSON?.contains("objects") == true, "compiler run output missing")
+}
+
+func testLocalModelRegistryLoadsPackManifest() throws {
+    let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+    try """
+    {"schema_version":1,"packs":[{"id":"embed","display_name":"Embedding","purpose":"semantic_search","estimated_size":"small","license_required":false}]}
+    """.write(to: temp, atomically: true, encoding: .utf8)
+    let registry = try LocalModelRegistry.load(from: temp)
+    try expect(registry.packs.first?.displayName == "Embedding", "model registry did not decode manifest")
+}
+
+func testObjectCorrectionExportRedactsSourceText() async throws {
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let repo = NoteRepository(database: db)
+    let store = ObjectStore(database: db)
+    let note = try await repo.createNote(title: "Corrections", body: "Decision: Secret source quote should stay local.")
+    let block = try await repo.blocks(noteID: note.id).first { $0.type == .paragraph }.unwrap("source block missing")
+    let object = VaultObject(
+        type: .decision,
+        title: "Secret source quote should stay local",
+        summary: "",
+        sourceNoteID: note.id,
+        sourceBlockID: block.id,
+        sourceQuote: block.text,
+        confidence: 0.9,
+        status: .accepted,
+        createdByProvider: "local",
+        createdByModel: "mock",
+        promptVersion: "object_extractor_v1",
+        sourceContentHash: block.contentHash
+    )
+    try await store.create(object, sourceInputJSON: #"{"source_quote":"Decision: Secret source quote should stay local."}"#)
+    let exported = try await store.correctionEventsJSON()
+    try expect(exported.contains("[redacted]"), "correction export did not redact source text")
+    try expect(!exported.contains("Secret source quote should stay local"), "correction export leaked source quote")
+}
+
+func testFixtureGeneratorCreatesSearchableVault() async throws {
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let databaseURL = try await TestVaultFixtureGenerator().generate(profile: .tiny, at: output)
+    let db = try VaultDatabase(path: databaseURL.path)
+    let search = SearchService(database: db)
+    let results = try await search.search("local-first responsive")
+    try expect(!results.isEmpty, "fixture vault was not searchable")
+}
+
+func testRetrievalContextPackageRedactsSensitiveMetadata() async throws {
+    let item = RetrievalContextItem(
+        kind: "note",
+        title: "Private",
+        text: "Sensitive body",
+        sourceNoteID: "note_sensitive",
+        sourceNoteTitle: "Private",
+        isSensitive: true
+    )
+    let package = RetrievalContextPackage(operation: "ask_current_note", query: "", items: [item])
+    try expect(package.includesSensitiveContent, "retrieval package did not mark sensitive content")
+    try expect(package.previewText.contains("[sensitive]"), "retrieval preview did not label sensitive item")
+}
+
+func generateFixtureVaults(at output: URL) async throws {
+    let generator = TestVaultFixtureGenerator()
+    for profile in TestVaultFixtureProfile.allCases {
+        let directory = output.appendingPathComponent(profile.rawValue, isDirectory: true)
+        let databaseURL = try await generator.generate(profile: profile, at: directory)
+        print("\(profile.rawValue): \(databaseURL.path)")
+    }
+    print("TheVaultTestHarness: generated fixture vaults at \(output.path)")
+}
+
+func testAppDataLocationsAndDiagnosticsAreRedacted() throws {
+    let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let locations = VaultAppDataLocations(
+        applicationSupport: temp.appendingPathComponent("Support", isDirectory: true),
+        database: temp.appendingPathComponent("Support/vault.sqlite"),
+        models: temp.appendingPathComponent("Support/Models", isDirectory: true),
+        caches: temp.appendingPathComponent("Caches", isDirectory: true),
+        logs: temp.appendingPathComponent("Logs", isDirectory: true),
+        diagnostics: temp.appendingPathComponent("Diagnostics", isDirectory: true)
+    )
+    for url in [locations.applicationSupport, locations.models, locations.caches, locations.logs, locations.diagnostics] {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    }
+    let output = try DiagnosticsExporter().writeBundle(locations: locations, summary: ["api_key": "secret", "status": "ok"])
+    let data = try Data(contentsOf: output.appendingPathComponent("summary.redacted.json"))
+    let text = String(data: data, encoding: .utf8) ?? ""
+    try expect(text.contains("[redacted]"), "diagnostics export did not redact secret-like fields")
+}
+
 func runEditorPerformanceSmoke() async throws {
     var results: [(String, Double, Double)] = []
     let parser = BlockParser()
@@ -417,6 +645,12 @@ func makeLargeBody(targetCharacters: Int) -> String {
 struct RejectingConfirmer: RemoteContextConfirmer {
     func confirmRemoteContext(_ preview: RemoteContextPreview) async -> Bool {
         false
+    }
+}
+
+struct AllowingConfirmer: RemoteContextConfirmer {
+    func confirmRemoteContext(_ preview: RemoteContextPreview) async -> Bool {
+        true
     }
 }
 

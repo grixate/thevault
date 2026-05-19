@@ -54,6 +54,9 @@ let package = Package(
             dependencies: [
                 "VaultAI",
                 "VaultCore"
+            ],
+            resources: [
+                .process("Resources")
             ]
         ),
         .executableTarget(

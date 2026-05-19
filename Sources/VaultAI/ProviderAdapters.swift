@@ -33,6 +33,12 @@ public final class LocalHelperProvider: ModelProvider {
         self.client = client
     }
 
+    public func listModels() async throws -> [ProviderModel] {
+        try await client.models().map { model in
+            ProviderModel(id: model.id, displayName: model.displayName, capabilities: capabilities, costHint: model.estimatedSize)
+        }
+    }
+
     public func generate(_ request: GenerationRequest) async throws -> GenerationResponse {
         let text = try await client.generate(model: request.model, prompt: request.prompt)
         return GenerationResponse(text: text, model: request.model)
@@ -77,6 +83,10 @@ public struct StubProvider: ModelProvider {
         self.id = descriptor.id
         self.displayName = descriptor.displayName
         self.capabilities = descriptor.capabilities
+    }
+
+    public func listModels() async throws -> [ProviderModel] {
+        [ProviderModel(id: id, displayName: displayName, capabilities: capabilities)]
     }
 
     public func generate(_ request: GenerationRequest) async throws -> GenerationResponse {
@@ -124,6 +134,10 @@ public final class CLIProvider: ModelProvider {
         self.id = configuration.id
         self.displayName = configuration.name
         self.configuration = configuration
+    }
+
+    public func listModels() async throws -> [ProviderModel] {
+        [ProviderModel(id: configuration.id, displayName: configuration.name, capabilities: capabilities)]
     }
 
     public func generate(_ request: GenerationRequest) async throws -> GenerationResponse {
@@ -208,6 +222,10 @@ public final class OpenAICompatibleProvider: ModelProvider {
         self.displayName = configuration.displayName
         self.configuration = configuration
         self.session = session
+    }
+
+    public func listModels() async throws -> [ProviderModel] {
+        [ProviderModel(id: "configured-default", displayName: "Configured default", capabilities: capabilities)]
     }
 
     public func generate(_ request: GenerationRequest) async throws -> GenerationResponse {
@@ -295,6 +313,10 @@ public final class AnthropicProvider: ModelProvider {
         self.session = session
     }
 
+    public func listModels() async throws -> [ProviderModel] {
+        [ProviderModel(id: "configured-default", displayName: "Configured default", capabilities: capabilities)]
+    }
+
     public func generate(_ request: GenerationRequest) async throws -> GenerationResponse {
         guard let apiKey, !apiKey.isEmpty else { throw ProviderError.missingAPIKey(displayName) }
         var urlRequest = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
@@ -323,7 +345,15 @@ public final class AnthropicProvider: ModelProvider {
         Return only JSON that conforms to this schema:
         \(request.jsonSchema)
         """
-        let response = try await generate(GenerationRequest(model: request.model, prompt: prompt, contextPreview: request.contextPreview))
+        let response = try await generate(GenerationRequest(
+            model: request.model,
+            prompt: prompt,
+            contextPreview: request.contextPreview,
+            sourceTitles: request.sourceTitles,
+            objectTitles: request.objectTitles,
+            estimatedTokens: request.estimatedTokens,
+            includesSensitiveContent: request.includesSensitiveContent
+        ))
         return StructuredGenerationResponse(json: response.text, model: response.model)
     }
 

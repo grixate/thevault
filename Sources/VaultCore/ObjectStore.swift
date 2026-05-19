@@ -46,6 +46,53 @@ public final class ObjectStore: Sendable {
         }
     }
 
+    public func object(id: String) async throws -> VaultObject? {
+        try await database.writer.read { db in
+            try Row.fetchOne(
+                db,
+                sql: "SELECT * FROM objects WHERE id = ?",
+                arguments: [id]
+            ).map(Self.object(from:))
+        }
+    }
+
+    public func searchObjects(query: String, limit: Int = 30) async throws -> [SearchResult] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let pattern = "%\(trimmed)%"
+        return try await database.writer.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                SELECT id, type, title, summary, source_quote, updated_at
+                FROM objects
+                WHERE status != 'dismissed'
+                  AND (
+                    title LIKE ? COLLATE NOCASE
+                    OR summary LIKE ? COLLATE NOCASE
+                    OR source_quote LIKE ? COLLATE NOCASE
+                    OR type LIKE ? COLLATE NOCASE
+                  )
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                arguments: [pattern, pattern, pattern, pattern, limit]
+            ).map { row in
+                let type: String = row["type"]
+                let title: String = row["title"]
+                let summary: String = row["summary"]
+                let quote: String = row["source_quote"]
+                return SearchResult(
+                    id: row["id"],
+                    kind: .object,
+                    title: "\(type.capitalized): \(title)",
+                    snippet: summary.isEmpty ? quote : summary,
+                    score: 0.8
+                )
+            }
+        }
+    }
+
     public func updateStatus(objectID: String, status: VaultObjectStatus, eventType: ObjectEventType) async throws {
         try await database.writer.write { db in
             let before = try Row.fetchOne(db, sql: "SELECT * FROM objects WHERE id = ?", arguments: [objectID]).map(Self.object(from:))
@@ -63,6 +110,33 @@ public final class ObjectStore: Sendable {
                 sourceInputJSON: nil
             )
         }
+    }
+
+    public func correctionEvents(limit: Int = 500) async throws -> [ObjectCorrectionEvent] {
+        try await database.writer.read { db in
+            try Row.fetchAll(
+                db,
+                sql: "SELECT * FROM object_events ORDER BY created_at DESC LIMIT ?",
+                arguments: [limit]
+            ).map(Self.event(from:))
+        }
+    }
+
+    public func correctionEventsJSON(limit: Int = 500, redacted: Bool = true) async throws -> String {
+        let events = try await correctionEvents(limit: limit)
+        let exported = events.map { event in
+            ObjectCorrectionEvent(
+                id: event.id,
+                objectID: event.objectID,
+                eventType: event.eventType,
+                beforeJSON: redacted ? Self.redactedObjectJSON(event.beforeJSON) : event.beforeJSON,
+                afterJSON: redacted ? Self.redactedObjectJSON(event.afterJSON) : event.afterJSON,
+                sourceInputJSON: redacted ? Self.redactedObjectJSON(event.sourceInputJSON) : event.sourceInputJSON,
+                createdAt: event.createdAt
+            )
+        }
+        let data = try JSONEncoder.vaultPretty.encode(exported)
+        return String(data: data, encoding: .utf8) ?? "[]"
     }
 
     public func edit(_ object: VaultObject) async throws {
@@ -169,5 +243,59 @@ public final class ObjectStore: Sendable {
             createdAt: VaultDate.date(row["created_at"]),
             updatedAt: VaultDate.date(row["updated_at"])
         )
+    }
+
+    static func event(from row: Row) -> ObjectCorrectionEvent {
+        ObjectCorrectionEvent(
+            id: row["id"],
+            objectID: row["object_id"],
+            eventType: row["event_type"],
+            beforeJSON: row["before_json"],
+            afterJSON: row["after_json"],
+            sourceInputJSON: row["source_input_json"],
+            createdAt: VaultDate.date(row["created_at"])
+        )
+    }
+
+    private static func redactedObjectJSON(_ json: String?) -> String? {
+        guard let json, !json.isEmpty else { return json }
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) else {
+            return "[redacted]"
+        }
+        let redacted = redactJSONValue(object)
+        guard let redactedData = try? JSONSerialization.data(withJSONObject: redacted, options: [.sortedKeys]) else {
+            return "[redacted]"
+        }
+        return String(data: redactedData, encoding: .utf8)
+    }
+
+    private static func redactJSONValue(_ value: Any) -> Any {
+        if var dictionary = value as? [String: Any] {
+            for key in dictionary.keys {
+                if ["body", "text", "title", "summary", "sourceQuote", "source_quote", "sourceInputJSON", "source_input_json"].contains(key) {
+                    dictionary[key] = "[redacted]"
+                } else {
+                    dictionary[key] = redactJSONValue(dictionary[key] as Any)
+                }
+            }
+            return dictionary
+        }
+        if let array = value as? [Any] {
+            return array.map(redactJSONValue)
+        }
+        if let string = value as? String, string.count > 180 {
+            return String(string.prefix(180)) + "..."
+        }
+        return value
+    }
+}
+
+private extension JSONEncoder {
+    static var vaultPretty: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
     }
 }

@@ -46,6 +46,12 @@ public final class ProviderRunStore: Sendable {
         }
     }
 
+    public func clearRuns() async throws {
+        try await database.writer.write { db in
+            try db.execute(sql: "DELETE FROM provider_runs")
+        }
+    }
+
     static func run(from row: Row) -> ProviderRun {
         ProviderRun(
             id: row["id"],

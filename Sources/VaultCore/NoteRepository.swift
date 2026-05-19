@@ -24,19 +24,29 @@ public final class NoteRepository: Sendable {
             let oldHash = existing?["body_hash"] as String?
             let oldRevision = (existing?["body_revision"] as Int?) ?? note.bodyRevision
             let revision = oldHash == nil || oldHash == newHash ? oldRevision : oldRevision + 1
+            let userVersion = oldHash == nil || oldHash == newHash ? note.userVersion : note.userVersion + 1
             try db.execute(
                 sql: """
-                INSERT INTO notes (id, title, body, body_hash, body_revision, space_id, pinned, pinned_at, archived, deleted_at, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO notes (
+                  id, title, body, body_format, body_hash, body_revision, content_hash,
+                  space_id, pinned, pinned_at, archived, archived_at, is_sensitive,
+                  user_version, deleted_at, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   title = excluded.title,
                   body = excluded.body,
+                  body_format = excluded.body_format,
                   body_hash = excluded.body_hash,
                   body_revision = excluded.body_revision,
+                  content_hash = excluded.content_hash,
                   space_id = excluded.space_id,
                   pinned = excluded.pinned,
                   pinned_at = excluded.pinned_at,
                   archived = excluded.archived,
+                  archived_at = excluded.archived_at,
+                  is_sensitive = excluded.is_sensitive,
+                  user_version = excluded.user_version,
                   deleted_at = excluded.deleted_at,
                   updated_at = excluded.updated_at
                 """,
@@ -44,12 +54,17 @@ public final class NoteRepository: Sendable {
                     note.id,
                     note.title,
                     note.body,
+                    note.bodyFormat,
                     newHash,
                     revision,
+                    newHash,
                     note.spaceID,
                     note.pinned,
                     note.pinnedAt.map(VaultDate.string),
                     note.archived,
+                    note.archivedAt.map(VaultDate.string),
+                    note.isSensitive,
+                    userVersion,
                     note.deletedAt.map(VaultDate.string),
                     VaultDate.string(note.createdAt),
                     VaultDate.string(note.updatedAt)
@@ -58,6 +73,7 @@ public final class NoteRepository: Sendable {
             var storedNote = note
             storedNote.bodyHash = newHash
             storedNote.bodyRevision = revision
+            storedNote.userVersion = userVersion
             try self.replaceBlocks(for: storedNote, db: db)
         }
     }
@@ -129,6 +145,15 @@ public final class NoteRepository: Sendable {
             try db.execute(
                 sql: "UPDATE notes SET space_id = ?, updated_at = ? WHERE id = ?",
                 arguments: [spaceID, VaultDate.string(Date()), noteID]
+            )
+        }
+    }
+
+    public func setSensitive(noteID: String, isSensitive: Bool) async throws {
+        try await database.writer.write { db in
+            try db.execute(
+                sql: "UPDATE notes SET is_sensitive = ?, updated_at = ? WHERE id = ?",
+                arguments: [isSensitive, VaultDate.string(Date()), noteID]
             )
         }
     }
@@ -259,12 +284,16 @@ public final class NoteRepository: Sendable {
             id: row["id"],
             title: row["title"],
             body: row["body"],
+            bodyFormat: (row["body_format"] as String?) ?? "markdownish",
             bodyHash: row["body_hash"],
             bodyRevision: row["body_revision"],
             spaceID: row["space_id"],
             pinned: row["pinned"],
             pinnedAt: (row["pinned_at"] as String?).map(VaultDate.date),
             archived: row["archived"],
+            archivedAt: (row["archived_at"] as String?).map(VaultDate.date),
+            isSensitive: (row["is_sensitive"] as Bool?) ?? false,
+            userVersion: (row["user_version"] as Int?) ?? 1,
             deletedAt: (row["deleted_at"] as String?).map(VaultDate.date),
             createdAt: VaultDate.date(row["created_at"]),
             updatedAt: VaultDate.date(row["updated_at"])

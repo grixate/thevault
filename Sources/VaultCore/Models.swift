@@ -8,12 +8,16 @@ public struct Note: Identifiable, Codable, Equatable, Sendable {
     public var id: String
     public var title: String
     public var body: String
+    public var bodyFormat: String
     public var bodyHash: String
     public var bodyRevision: Int
     public var spaceID: String?
     public var pinned: Bool
     public var pinnedAt: Date?
     public var archived: Bool
+    public var archivedAt: Date?
+    public var isSensitive: Bool
+    public var userVersion: Int
     public var deletedAt: Date?
     public var createdAt: Date
     public var updatedAt: Date
@@ -22,12 +26,16 @@ public struct Note: Identifiable, Codable, Equatable, Sendable {
         id: String = VaultID.make("note"),
         title: String = "",
         body: String = "",
+        bodyFormat: String = "markdownish",
         bodyHash: String? = nil,
         bodyRevision: Int = 0,
         spaceID: String? = nil,
         pinned: Bool = false,
         pinnedAt: Date? = nil,
         archived: Bool = false,
+        archivedAt: Date? = nil,
+        isSensitive: Bool = false,
+        userVersion: Int = 1,
         deletedAt: Date? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
@@ -35,12 +43,16 @@ public struct Note: Identifiable, Codable, Equatable, Sendable {
         self.id = id
         self.title = title
         self.body = body
+        self.bodyFormat = bodyFormat
         self.bodyHash = bodyHash ?? Hashing.sha256(body)
         self.bodyRevision = bodyRevision
         self.spaceID = spaceID
         self.pinned = pinned
         self.pinnedAt = pinnedAt
         self.archived = archived
+        self.archivedAt = archivedAt
+        self.isSensitive = isSensitive
+        self.userVersion = userVersion
         self.deletedAt = deletedAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -75,6 +87,9 @@ public struct Space: Identifiable, Codable, Equatable, Sendable {
     public var id: String
     public var name: String
     public var sortIndex: Int
+    public var deletedAt: Date?
+    public var isSensitive: Bool
+    public var remotePolicy: String
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -82,12 +97,18 @@ public struct Space: Identifiable, Codable, Equatable, Sendable {
         id: String = VaultID.make("space"),
         name: String,
         sortIndex: Int = 0,
+        deletedAt: Date? = nil,
+        isSensitive: Bool = false,
+        remotePolicy: String = "inherit",
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
         self.id = id
         self.name = name
         self.sortIndex = sortIndex
+        self.deletedAt = deletedAt
+        self.isSensitive = isSensitive
+        self.remotePolicy = remotePolicy
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -441,6 +462,214 @@ public struct ProviderRun: Identifiable, Codable, Equatable, Sendable {
         self.tokensOut = tokensOut
         self.durationMilliseconds = durationMilliseconds
         self.createdAt = createdAt
+    }
+}
+
+public struct ObjectCorrectionEvent: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var objectID: String?
+    public var eventType: String
+    public var beforeJSON: String?
+    public var afterJSON: String?
+    public var sourceInputJSON: String?
+    public var createdAt: Date
+
+    public init(
+        id: String,
+        objectID: String?,
+        eventType: String,
+        beforeJSON: String?,
+        afterJSON: String?,
+        sourceInputJSON: String?,
+        createdAt: Date
+    ) {
+        self.id = id
+        self.objectID = objectID
+        self.eventType = eventType
+        self.beforeJSON = beforeJSON
+        self.afterJSON = afterJSON
+        self.sourceInputJSON = sourceInputJSON
+        self.createdAt = createdAt
+    }
+}
+
+public struct CompilerRun: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var noteID: String?
+    public var blockID: String?
+    public var providerID: String
+    public var modelID: String
+    public var status: String
+    public var inputHash: String
+    public var outputJSON: String?
+    public var errorMessage: String?
+    public var createdAt: Date
+    public var durationMilliseconds: Int?
+
+    public init(
+        id: String = VaultID.make("compiler"),
+        noteID: String?,
+        blockID: String?,
+        providerID: String,
+        modelID: String,
+        status: String,
+        inputHash: String,
+        outputJSON: String? = nil,
+        errorMessage: String? = nil,
+        createdAt: Date = Date(),
+        durationMilliseconds: Int? = nil
+    ) {
+        self.id = id
+        self.noteID = noteID
+        self.blockID = blockID
+        self.providerID = providerID
+        self.modelID = modelID
+        self.status = status
+        self.inputHash = inputHash
+        self.outputJSON = outputJSON
+        self.errorMessage = errorMessage
+        self.createdAt = createdAt
+        self.durationMilliseconds = durationMilliseconds
+    }
+}
+
+public struct LocalModelPack: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var displayName: String
+    public var purpose: String
+    public var estimatedSize: String
+    public var required: Bool
+
+    public init(id: String, displayName: String, purpose: String, estimatedSize: String, required: Bool = false) {
+        self.id = id
+        self.displayName = displayName
+        self.purpose = purpose
+        self.estimatedSize = estimatedSize
+        self.required = required
+    }
+}
+
+public enum ObjectRelationType: String, Codable, CaseIterable, Sendable {
+    case supports
+    case contradicts
+    case refines
+    case related
+    case duplicates
+}
+
+public enum ObjectRelationStatus: String, Codable, CaseIterable, Sendable {
+    case proposed
+    case accepted
+    case dismissed
+}
+
+public struct ObjectRelation: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var fromObjectID: String
+    public var toObjectID: String
+    public var relationType: ObjectRelationType
+    public var confidence: Double
+    public var status: ObjectRelationStatus
+    public var createdByProvider: String
+    public var createdByModel: String
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: String = VaultID.make("rel"),
+        fromObjectID: String,
+        toObjectID: String,
+        relationType: ObjectRelationType,
+        confidence: Double,
+        status: ObjectRelationStatus = .proposed,
+        createdByProvider: String,
+        createdByModel: String,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.fromObjectID = fromObjectID
+        self.toObjectID = toObjectID
+        self.relationType = relationType
+        self.confidence = confidence
+        self.status = status
+        self.createdByProvider = createdByProvider
+        self.createdByModel = createdByModel
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct RetrievalContextItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var kind: String
+    public var title: String
+    public var text: String
+    public var sourceNoteID: String?
+    public var sourceNoteTitle: String?
+    public var sourceBlockID: String?
+    public var sourceRange: BlockRange?
+    public var isSensitive: Bool
+
+    public init(
+        id: String = VaultID.make("ctx"),
+        kind: String,
+        title: String,
+        text: String,
+        sourceNoteID: String? = nil,
+        sourceNoteTitle: String? = nil,
+        sourceBlockID: String? = nil,
+        sourceRange: BlockRange? = nil,
+        isSensitive: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.text = text
+        self.sourceNoteID = sourceNoteID
+        self.sourceNoteTitle = sourceNoteTitle
+        self.sourceBlockID = sourceBlockID
+        self.sourceRange = sourceRange
+        self.isSensitive = isSensitive
+    }
+}
+
+public struct RetrievalContextPackage: Codable, Equatable, Sendable {
+    public var operation: String
+    public var query: String
+    public var items: [RetrievalContextItem]
+    public var estimatedTokens: Int
+    public var includesSensitiveContent: Bool
+
+    public init(operation: String, query: String, items: [RetrievalContextItem]) {
+        self.operation = operation
+        self.query = query
+        self.items = items
+        self.estimatedTokens = max(1, items.reduce(0) { $0 + $1.text.count } / 4)
+        self.includesSensitiveContent = items.contains(where: \.isSensitive)
+    }
+
+    public var promptText: String {
+        items.map { item in
+            """
+            [\(item.kind)] \(item.title)
+            Source note: \(item.sourceNoteTitle ?? item.sourceNoteID ?? "Unknown")
+            \(item.text)
+            """
+        }.joined(separator: "\n\n")
+    }
+
+    public var previewText: String {
+        let preview = items.map { item in
+            let redacted = item.isSensitive ? " [sensitive]" : ""
+            return "- \(item.kind): \(item.title)\(redacted)\n  \(String(item.text.prefix(280)))"
+        }.joined(separator: "\n")
+        return """
+        Operation: \(operation)
+        Estimated tokens: \(estimatedTokens)
+
+        \(preview)
+        """
     }
 }
 

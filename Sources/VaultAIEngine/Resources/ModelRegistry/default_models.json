@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "packs": [
+    {
+      "id": "embeddinggemma-compatible",
+      "display_name": "EmbeddingGemma-compatible Search Pack",
+      "purpose": "semantic_search",
+      "estimated_size": "< 200 MB RAM with quantization",
+      "download_mode": "on_demand",
+      "license_required": false
+    },
+    {
+      "id": "gemma-object-compatible",
+      "display_name": "Gemma 4 E2B Object Pack",
+      "purpose": "object_extraction",
+      "estimated_size": "about 5 GB",
+      "download_mode": "on_demand",
+      "license_required": false
+    }
+  ]
+}

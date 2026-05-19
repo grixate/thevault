@@ -1,0 +1,16 @@
+root ::= "{" space "\"objects\"" space ":" space objects-array "}" space
+objects-array ::= "[" space (object ("," space object){0,7})? "]" space
+object ::= "{" space type-kv "," space title-kv "," space summary-kv "," space quote-kv "," space confidence-kv "}" space
+type-kv ::= "\"type\"" space ":" space object-type
+object-type ::= ("\"idea\"" | "\"question\"" | "\"decision\"" | "\"task\"" | "\"claim\"" | "\"concept\"" | "\"source\"") space
+title-kv ::= "\"title\"" space ":" space short-string
+summary-kv ::= "\"summary\"" space ":" space medium-string
+quote-kv ::= "\"source_quote\"" space ":" space quote-string
+confidence-kv ::= "\"confidence\"" space ":" space confidence
+short-string ::= "\"" char{1,140} "\"" space
+medium-string ::= "\"" char{0,420} "\"" space
+quote-string ::= "\"" char{1,800} "\"" space
+char ::= [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+confidence ::= ("0" ("." [0-9]{1,3})? | "1" ("." "0"{1,3})?) space
+space ::= [ \n\t]*

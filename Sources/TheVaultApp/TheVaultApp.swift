@@ -99,6 +99,7 @@ struct TheVaultApp: App {
                 .keyboardShortcut("i", modifiers: [.command, .shift])
 
                 Button("Search All Notes") {
+                    model.commandPaletteMode = .search
                     model.showCommandPalette = true
                 }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
@@ -123,11 +124,13 @@ struct TheVaultApp: App {
                 }
 
                 Button("Command Palette") {
+                    model.commandPaletteMode = .command
                     model.showCommandPalette = true
                 }
                 .keyboardShortcut("k", modifiers: .command)
 
                 Button("Quick Open Note") {
+                    model.commandPaletteMode = .quickOpen
                     model.showCommandPalette = true
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
@@ -136,6 +139,12 @@ struct TheVaultApp: App {
                     model.showIntelligenceTray.toggle()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
+
+                Button("Toggle Focus Mode") {
+                    model.focusMode.toggle()
+                    Task { await model.saveSettings() }
+                }
+                .keyboardShortcut("f", modifiers: [.command, .option])
 
                 Button("Close Vault Surface") {
                     model.showCommandPalette = false
@@ -173,6 +182,102 @@ struct RewriteProposal: Identifiable {
     var proposed: String
 }
 
+enum CommandPaletteMode: String {
+    case command
+    case quickOpen
+    case search
+}
+
+enum VaultSearchFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case notes = "Notes"
+    case decisions = "Decisions"
+    case questions = "Questions"
+    case tasks = "Tasks"
+    case concepts = "Concepts"
+    case sources = "Sources"
+
+    var id: String { rawValue }
+
+    var objectType: VaultObjectType? {
+        switch self {
+        case .all, .notes:
+            return nil
+        case .decisions:
+            return .decision
+        case .questions:
+            return .question
+        case .tasks:
+            return .task
+        case .concepts:
+            return .concept
+        case .sources:
+            return .source
+        }
+    }
+}
+
+struct ToastItem: Identifiable, Equatable {
+    let id = UUID()
+    var message: String
+}
+
+enum VaultSettingsTab: String, CaseIterable, Identifiable {
+    case general = "General"
+    case appearance = "Appearance"
+    case editor = "Editor"
+    case search = "Search"
+    case localIntelligence = "Local Intelligence"
+    case providers = "Providers"
+    case privacy = "Privacy"
+    case advanced = "Advanced"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .general: "gearshape"
+        case .appearance: "paintbrush"
+        case .editor: "text.cursor"
+        case .search: "magnifyingglass"
+        case .localIntelligence: "cpu"
+        case .providers: "network"
+        case .privacy: "lock.shield"
+        case .advanced: "wrench.and.screwdriver"
+        }
+    }
+}
+
+@MainActor
+final class RemoteConfirmationRequest: Identifiable {
+    let id = UUID()
+    let preview: RemoteContextPreview
+    private var continuation: CheckedContinuation<Bool, Never>?
+
+    init(preview: RemoteContextPreview, continuation: CheckedContinuation<Bool, Never>) {
+        self.preview = preview
+        self.continuation = continuation
+    }
+
+    func resolve(_ allowed: Bool) {
+        continuation?.resume(returning: allowed)
+        continuation = nil
+    }
+}
+
+final class AppRemoteConfirmer: RemoteContextConfirmer, @unchecked Sendable {
+    private weak var model: AppModel?
+
+    init(model: AppModel) {
+        self.model = model
+    }
+
+    func confirmRemoteContext(_ preview: RemoteContextPreview) async -> Bool {
+        guard let model else { return false }
+        return await model.confirmRemoteContext(preview)
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var notes: [Note] = []
@@ -206,6 +311,18 @@ final class AppModel: ObservableObject {
     @Published var showVersionHistory = false
     @Published var noteVersions: [NoteVersion] = []
     @Published var rewriteProposal: RewriteProposal?
+    @Published var uiSettings = VaultUISettings()
+    @Published var generalSettings = VaultGeneralSettings()
+    @Published var searchSettings = VaultSearchSettings()
+    @Published var providerSettings = VaultProviderSettings()
+    @Published var focusMode = false
+    @Published var commandPaletteMode: CommandPaletteMode = .command
+    @Published var selectedSearchFilter: VaultSearchFilter = .all
+    @Published var selectedSettingsTab: VaultSettingsTab = .general
+    @Published var providerRuns: [ProviderRun] = []
+    @Published var remoteConfirmationRequest: RemoteConfirmationRequest?
+    @Published var toastQueue: [ToastItem] = []
+    @Published var diskUsageText = "Not checked"
 
     private var database: VaultDatabase?
     private var notesRepository: NoteRepository?
@@ -220,6 +337,8 @@ final class AppModel: ObservableObject {
     private var editorDraftStore: EditorDraftStore?
     private var noteVersionStore: NoteVersionStore?
     private var objectSourceSpanStore: ObjectSourceSpanStore?
+    private var retrievalBuilder: RetrievalContextBuilder?
+    private var appLocations: VaultAppDataLocations?
     private let embedder = DeterministicEmbeddingService()
     private let keychain = KeychainStore()
     private let jobQueue = BackgroundJobQueue()
@@ -232,31 +351,56 @@ final class AppModel: ObservableObject {
         notes.first { $0.id == selectedNoteID }
     }
 
+    var preferredColorScheme: ColorScheme? {
+        switch uiSettings.appearanceMode {
+        case .system:
+            return nil
+        case .light:
+            return .light
+        case .dark:
+            return .dark
+        }
+    }
+
+    var wordCount: Int {
+        draftBody.split { $0.isWhitespace || $0.isNewline }.count
+    }
+
     func bootstrap() async {
         guard database == nil else { return }
         do {
             let database = try VaultDatabase.live()
+            self.appLocations = try VaultAppDataLocations.live()
             let vectorStore = SQLiteVectorStore(database: database)
             self.database = database
             self.vectorStore = vectorStore
-            self.notesRepository = NoteRepository(database: database)
+            let notesRepository = NoteRepository(database: database)
+            let searchService = SearchService(database: database, vectorStore: vectorStore)
+            let objectStore = ObjectStore(database: database)
+            self.notesRepository = notesRepository
             self.spaceRepository = SpaceRepository(database: database)
             self.tagRepository = TagRepository(database: database)
-            self.searchService = SearchService(database: database, vectorStore: vectorStore)
-            self.objectStore = ObjectStore(database: database)
+            self.searchService = searchService
+            self.objectStore = objectStore
             self.settingsStore = SettingsStore(database: database)
             self.attachmentStore = try AttachmentStore.live(database: database)
             self.providerRunStore = ProviderRunStore(database: database)
             self.editorDraftStore = EditorDraftStore(database: database)
             self.noteVersionStore = NoteVersionStore(database: database)
             self.objectSourceSpanStore = ObjectSourceSpanStore(database: database)
+            self.retrievalBuilder = RetrievalContextBuilder(
+                notes: notesRepository,
+                objects: objectStore,
+                search: searchService
+            )
             await loadSettings()
-            showLocalIntelligenceSetup = !localSettings.setupCompleted
+            showLocalIntelligenceSetup = false
             await reloadSpaces()
             await reloadTags()
             await reloadNotes(selectFirstIfNeeded: true)
             let status = await helperController.status()
             helperStatus = status.running ? status.message : (localSettings.semanticSearchEnabled ? "Fallback semantic index ready" : "Optional helper stopped")
+            refreshDiskUsage()
         } catch {
             errorMessage = error.localizedDescription
             VaultLog.launch.error("Bootstrap failed: \(error.localizedDescription)")
@@ -276,6 +420,30 @@ final class AppModel: ObservableObject {
                 forKey: "editor_preferences",
                 default: EditorPreferences()
             )
+            uiSettings = try await settingsStore.value(
+                VaultUISettings.self,
+                forKey: "ui_preferences",
+                default: VaultUISettings()
+            )
+            generalSettings = try await settingsStore.value(
+                VaultGeneralSettings.self,
+                forKey: "general_preferences",
+                default: VaultGeneralSettings()
+            )
+            searchSettings = try await settingsStore.value(
+                VaultSearchSettings.self,
+                forKey: "search_preferences",
+                default: VaultSearchSettings()
+            )
+            providerSettings = try await settingsStore.value(
+                VaultProviderSettings.self,
+                forKey: "provider_preferences",
+                default: VaultProviderSettings()
+            )
+            if localSettings.semanticSearchEnabled {
+                searchSettings.semanticSearchEnabled = true
+            }
+            focusMode = uiSettings.focusModeEnabled
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -286,6 +454,12 @@ final class AppModel: ObservableObject {
         do {
             try await settingsStore.set(localSettings, forKey: "local_intelligence")
             try await settingsStore.set(editorPreferences, forKey: "editor_preferences")
+            uiSettings.focusModeEnabled = focusMode
+            try await settingsStore.set(uiSettings, forKey: "ui_preferences")
+            try await settingsStore.set(generalSettings, forKey: "general_preferences")
+            searchSettings.semanticSearchEnabled = localSettings.semanticSearchEnabled
+            try await settingsStore.set(searchSettings, forKey: "search_preferences")
+            try await settingsStore.set(providerSettings, forKey: "provider_preferences")
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -325,7 +499,13 @@ final class AppModel: ObservableObject {
             }
             objectCounts = try await notesRepository.objectCounts(noteIDs: notes.map(\.id))
             if selectFirstIfNeeded, selectedNoteID == nil {
-                selectedNoteID = notes.first?.id
+                if generalSettings.openLastNoteOnLaunch,
+                   let lastSelectedNoteID = generalSettings.lastSelectedNoteID,
+                   notes.contains(where: { $0.id == lastSelectedNoteID }) {
+                    selectedNoteID = lastSelectedNoteID
+                } else {
+                    selectedNoteID = notes.first?.id
+                }
                 loadSelectedDraft()
                 await recoverDraftIfNeeded()
                 await loadSelectedBlocks()
@@ -366,6 +546,8 @@ final class AppModel: ObservableObject {
     func select(noteID: String?) {
         flushDraftNow()
         selectedNoteID = noteID
+        generalSettings.lastSelectedNoteID = noteID
+        Task { await saveSettings() }
         loadSelectedDraft()
         Task {
             await recoverDraftIfNeeded()
@@ -413,11 +595,23 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func setSelectedNoteSensitive(_ isSensitive: Bool) async {
+        guard let selectedNoteID, let notesRepository else { return }
+        do {
+            try await notesRepository.setSensitive(noteID: selectedNoteID, isSensitive: isSensitive)
+            await reloadNotes()
+            loadSelectedDraft()
+            showToast(isSensitive ? "Note marked sensitive" : "Note sensitivity removed")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func createNote() async {
         guard let notesRepository else { return }
         do {
             var note = try await notesRepository.createNote(title: "", body: "")
-            if case .space(let spaceID) = selectedFilter {
+            if generalSettings.defaultNewNoteLocation == "current_scope", case .space(let spaceID) = selectedFilter {
                 note.spaceID = spaceID
                 try await notesRepository.upsert(note)
             }
@@ -490,9 +684,29 @@ final class AppModel: ObservableObject {
     }
 
     func runSearch() async {
-        guard let searchService else { return }
+        guard let searchService, searchSettings.keywordSearchEnabled else { return }
         do {
-            searchResults = try await searchService.search(searchText, includeSemantic: localSettings.semanticSearchEnabled)
+            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else {
+                searchResults = []
+                return
+            }
+            let includeNotes = selectedSearchFilter == .all || selectedSearchFilter == .notes
+            let includeObjects = selectedSearchFilter != .notes
+            var results: [SearchResult] = []
+            if includeNotes {
+                results.append(contentsOf: try await searchService.search(query, includeSemantic: localSettings.semanticSearchEnabled && searchSettings.semanticSearchEnabled))
+            }
+            if includeObjects {
+                let objectResults = try await objectStore?.searchObjects(query: query) ?? []
+                if let type = selectedSearchFilter.objectType {
+                    let prefix = "\(type.rawValue.capitalized):"
+                    results.append(contentsOf: objectResults.filter { $0.title.hasPrefix(prefix) })
+                } else {
+                    results.append(contentsOf: objectResults)
+                }
+            }
+            searchResults = results.sorted { $0.score > $1.score }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -719,10 +933,75 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func createObjectFromSelection(type: VaultObjectType = .idea) async {
+        guard let range = EditorCommandController.shared.selectedRange,
+              range.lengthUTF16 > 0,
+              let selectedNoteID,
+              let objectStore else {
+            errorMessage = "Select text before creating an object."
+            return
+        }
+        let quote = EditorCommandController.shared.selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !quote.isEmpty else {
+            errorMessage = "Select text before creating an object."
+            return
+        }
+        if selectedBlocks.isEmpty {
+            await loadSelectedBlocks()
+        }
+        guard let block = selectedBlocks.first(where: { block in
+            range.startUTF16 >= block.startUTF16 && range.startUTF16 <= block.startUTF16 + max(block.lengthUTF16, 1)
+        }) else {
+            errorMessage = "The selection is not attached to a source block yet."
+            return
+        }
+        let object = VaultObject(
+            type: type,
+            title: String(quote.prefix(90)),
+            summary: "",
+            sourceNoteID: selectedNoteID,
+            sourceBlockID: block.id,
+            sourceQuote: quote,
+            confidence: 1,
+            status: .accepted,
+            createdByProvider: "user",
+            createdByModel: "manual_selection",
+            promptVersion: "manual_object_v1",
+            sourceContentHash: block.contentHash
+        )
+        do {
+            try await objectStore.create(object, sourceInputJSON: quote)
+            try await objectSourceSpanStore?.upsert(ObjectSourceSpan(
+                objectID: object.id,
+                noteID: selectedNoteID,
+                blockID: block.id,
+                quote: quote,
+                range: range,
+                bodyRevision: block.bodyRevision,
+                contentHash: block.contentHash
+            ))
+            await loadObjects()
+            showIntelligenceTray = true
+            showToast("Object created from selection")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func openSource(for object: VaultObject) {
         select(noteID: object.sourceNoteID)
         showIntelligenceTray = false
         Task { await highlightSource(for: object) }
+    }
+
+    func openSourceForObjectID(_ objectID: String) async {
+        do {
+            if let object = try await objectStore?.object(id: objectID) {
+                openSource(for: object)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func startHelper() async {
@@ -777,6 +1056,10 @@ final class AppModel: ObservableObject {
     }
 
     func testProvider(_ descriptor: ProviderDescriptor) async {
+        guard isProviderEnabled(descriptor) else {
+            providerTestStatus[descriptor.id] = "Provider is disabled"
+            return
+        }
         if descriptor.capabilities.supportsOffline {
             providerTestStatus[descriptor.id] = descriptor.id == "local_helper" ? helperStatus : "Local placeholder ready"
             return
@@ -786,7 +1069,7 @@ final class AppModel: ObservableObject {
             _ = try await router.generate(
                 providerID: descriptor.id,
                 request: GenerationRequest(
-                    model: descriptor.defaultModel,
+                    model: configuredModel(for: descriptor),
                     prompt: "Reply with OK.",
                     contextPreview: "Provider connection test without note context."
                 )
@@ -800,25 +1083,35 @@ final class AppModel: ObservableObject {
     func askCurrentNote(provider descriptor: ProviderDescriptor) async {
         flushDraftNow()
         guard let selectedNote else { return }
+        guard isProviderEnabled(descriptor) else {
+            errorMessage = "\(descriptor.displayName) is disabled in Provider settings."
+            return
+        }
         var currentNote = selectedNote
         currentNote.title = draftTitle
         currentNote.body = draftBody
         do {
+            let contextPackage = try await retrievalBuilder?.currentNotePackage(note: currentNote, includeObjects: true)
             let prompt = """
             Answer briefly using only this note as context.
 
             Title: \(currentNote.displayTitle)
 
-            \(currentNote.body)
+            \(contextPackage?.promptText ?? currentNote.body)
             """
             let router = await makeProviderRouter()
             let response = try await router.generate(
                 providerID: descriptor.id,
                 request: GenerationRequest(
-                    model: descriptor.defaultModel,
+                    model: configuredModel(for: descriptor),
                     prompt: prompt,
-                    contextPreview: String(prompt.prefix(1_500))
-                )
+                    contextPreview: String((contextPackage?.previewText ?? prompt).prefix(1_500)),
+                    sourceTitles: contextPackage?.items.compactMap(\.sourceNoteTitle).uniquePreservingOrder() ?? [currentNote.displayTitle],
+                    objectTitles: contextPackage?.items.filter { $0.kind.hasPrefix("object_") }.map(\.title) ?? [],
+                    estimatedTokens: contextPackage?.estimatedTokens,
+                    includesSensitiveContent: contextPackage?.includesSensitiveContent ?? currentNote.isSensitive
+                ),
+                currentSpaceAllowsRemote: currentSpaceAllowsRemote(for: currentNote)
             )
             remoteAnswer = response.text
             showIntelligenceTray = true
@@ -974,21 +1267,30 @@ final class AppModel: ObservableObject {
     }
 
     private func makeProviderRouter() async -> ProviderRouter {
-        let gate = RemotePrivacyGate(mode: localSettings.privacyMode, confirmer: AppKitRemoteConfirmer())
+        let gate = RemotePrivacyGate(mode: localSettings.privacyMode, confirmer: AppRemoteConfirmer(model: self))
+        let openAI = ProviderRegistry.descriptors.first { $0.id == "openai" }!
+        let openRouter = ProviderRegistry.descriptors.first { $0.id == "openrouter" }!
+        let deepSeek = ProviderRegistry.descriptors.first { $0.id == "deepseek" }!
+        let kimi = ProviderRegistry.descriptors.first { $0.id == "moonshot_kimi" }!
+        let qwen = ProviderRegistry.descriptors.first { $0.id == "alibaba_qwen" }!
+        let custom = ProviderRegistry.descriptors.first { $0.id == "custom_openai_compatible" }!
+        let localCompatible = ProviderRegistry.descriptors.first { $0.id == "local_openai_compatible" }!
+        let cliDescriptor = ProviderRegistry.descriptors.first { $0.id == "cli" }!
+        let cliConfiguration = providerConfiguration(for: cliDescriptor)
         let providers: [any ModelProvider] = [
             LocalHelperProvider(client: await helperController.makeClient()),
             StubProvider(descriptor: ProviderRegistry.descriptors.first { $0.id == "apple_foundation_models" }!),
             OpenAICompatibleProvider(configuration: OpenAICompatibleConfiguration(
                 providerID: "openai",
                 displayName: "OpenAI",
-                baseURL: URL(string: "https://api.openai.com/v1")!,
+                baseURL: configuredBaseURL(for: openAI),
                 apiKey: providerKey(providerID: "openai")
             )),
             AnthropicProvider(apiKey: providerKey(providerID: "anthropic")),
             OpenAICompatibleProvider(configuration: OpenAICompatibleConfiguration(
                 providerID: "openrouter",
                 displayName: "OpenRouter",
-                baseURL: URL(string: "https://openrouter.ai/api/v1")!,
+                baseURL: configuredBaseURL(for: openRouter),
                 apiKey: providerKey(providerID: "openrouter"),
                 defaultHeaders: [
                     "HTTP-Referer": "https://the-vault.local",
@@ -998,36 +1300,170 @@ final class AppModel: ObservableObject {
             OpenAICompatibleProvider(configuration: OpenAICompatibleConfiguration(
                 providerID: "deepseek",
                 displayName: "DeepSeek",
-                baseURL: URL(string: "https://api.deepseek.com")!,
+                baseURL: configuredBaseURL(for: deepSeek),
                 apiKey: providerKey(providerID: "deepseek")
             )),
             OpenAICompatibleProvider(configuration: OpenAICompatibleConfiguration(
                 providerID: "moonshot_kimi",
                 displayName: "Moonshot / Kimi",
-                baseURL: URL(string: "https://api.moonshot.ai/v1")!,
+                baseURL: configuredBaseURL(for: kimi),
                 apiKey: providerKey(providerID: "moonshot_kimi")
             )),
             OpenAICompatibleProvider(configuration: OpenAICompatibleConfiguration(
                 providerID: "alibaba_qwen",
                 displayName: "Alibaba Cloud / Qwen",
-                baseURL: URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1")!,
+                baseURL: configuredBaseURL(for: qwen),
                 apiKey: providerKey(providerID: "alibaba_qwen")
             )),
             OpenAICompatibleProvider(configuration: OpenAICompatibleConfiguration(
                 providerID: "custom_openai_compatible",
                 displayName: "Custom OpenAI-compatible",
-                baseURL: URL(string: "https://api.openai.com/v1")!,
+                baseURL: configuredBaseURL(for: custom),
                 apiKey: providerKey(providerID: "custom_openai_compatible")
             )),
             OpenAICompatibleProvider(configuration: OpenAICompatibleConfiguration(
                 providerID: "local_openai_compatible",
                 displayName: "Local OpenAI-compatible",
-                baseURL: URL(string: "http://127.0.0.1:11434/v1")!,
+                baseURL: configuredBaseURL(for: localCompatible),
                 apiKey: "local"
             )),
-            CLIProvider(configuration: CLIProviderConfiguration(id: "cli", name: "CLI Adapter", command: "/usr/bin/env", args: ["cat"]))
+            CLIProvider(configuration: CLIProviderConfiguration(
+                id: "cli",
+                name: "CLI Adapter",
+                command: cliConfiguration.cliCommand,
+                args: cliConfiguration.cliArguments.split(separator: " ").map(String.init),
+                timeoutMilliseconds: cliConfiguration.cliTimeoutMilliseconds
+            ))
         ]
         return ProviderRouter(providers: providers, privacyGate: gate, runStore: providerRunStore)
+    }
+
+    func confirmRemoteContext(_ preview: RemoteContextPreview) async -> Bool {
+        await withCheckedContinuation { continuation in
+            remoteConfirmationRequest = RemoteConfirmationRequest(preview: preview, continuation: continuation)
+        }
+    }
+
+    func resolveRemoteConfirmation(_ allowed: Bool) {
+        remoteConfirmationRequest?.resolve(allowed)
+        remoteConfirmationRequest = nil
+        if !allowed {
+            showToast("Remote request cancelled")
+        }
+    }
+
+    func loadProviderRuns() async {
+        do {
+            providerRuns = try await providerRunStore?.recentRuns(limit: 100) ?? []
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func clearProviderRuns() async {
+        do {
+            try await providerRunStore?.clearRuns()
+            providerRuns = []
+            showToast("Provider history cleared")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func refreshDiskUsage() {
+        guard let appLocations else { return }
+        let bytes = appLocations.diskUsageBytes()
+        diskUsageText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    func exportDiagnostics() async {
+        do {
+            let locations = try appLocations ?? VaultAppDataLocations.live()
+            let url = try DiagnosticsExporter().writeBundle(locations: locations, summary: [
+                "helper_status": helperStatus,
+                "helper_runtime": helperRuntime,
+                "privacy_mode": localSettings.privacyMode.rawValue,
+                "semantic_search": "\(localSettings.semanticSearchEnabled)",
+                "object_extraction": "\(localSettings.objectExtractionEnabled)",
+                "disk_usage": diskUsageText
+            ])
+            showToast("Diagnostics exported to \(url.lastPathComponent)")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func showToast(_ message: String) {
+        toastQueue.append(ToastItem(message: message))
+    }
+
+    func dismissToast(_ toast: ToastItem) {
+        toastQueue.removeAll { $0.id == toast.id }
+    }
+
+    func providerConfiguration(for provider: ProviderDescriptor) -> VaultProviderConfiguration {
+        var configuration = providerSettings.configurations[provider.id] ?? VaultProviderConfiguration(
+            providerID: provider.id,
+            enabled: provider.capabilities.supportsOffline,
+            baseURL: defaultBaseURL(for: provider.id),
+            defaultModel: provider.defaultModel
+        )
+        if configuration.defaultModel.isEmpty {
+            configuration.defaultModel = provider.defaultModel
+        }
+        if configuration.baseURL.isEmpty {
+            configuration.baseURL = defaultBaseURL(for: provider.id)
+        }
+        return configuration
+    }
+
+    func updateProviderConfiguration(_ configuration: VaultProviderConfiguration) {
+        providerSettings.configurations[configuration.providerID] = configuration
+        Task { await saveSettings() }
+    }
+
+    func configuredModel(for descriptor: ProviderDescriptor) -> String {
+        providerConfiguration(for: descriptor).defaultModel.isEmpty ? descriptor.defaultModel : providerConfiguration(for: descriptor).defaultModel
+    }
+
+    func isProviderEnabled(_ descriptor: ProviderDescriptor) -> Bool {
+        providerConfiguration(for: descriptor).enabled || descriptor.capabilities.supportsOffline
+    }
+
+    private func defaultBaseURL(for providerID: String) -> String {
+        switch providerID {
+        case "openai":
+            return "https://api.openai.com/v1"
+        case "openrouter":
+            return "https://openrouter.ai/api/v1"
+        case "deepseek":
+            return "https://api.deepseek.com"
+        case "moonshot_kimi":
+            return "https://api.moonshot.ai/v1"
+        case "alibaba_qwen":
+            return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        case "custom_openai_compatible":
+            return "https://api.openai.com/v1"
+        case "local_openai_compatible":
+            return "http://127.0.0.1:11434/v1"
+        default:
+            return ""
+        }
+    }
+
+    private func configuredBaseURL(for descriptor: ProviderDescriptor) -> URL {
+        let configuration = providerConfiguration(for: descriptor)
+        return URL(string: configuration.baseURL) ?? URL(string: defaultBaseURL(for: descriptor.id)) ?? URL(string: "http://127.0.0.1")!
+    }
+
+    private func currentSpaceAllowsRemote(for note: Note) -> Bool {
+        if note.isSensitive { return false }
+        guard let spaceID = note.spaceID,
+              let space = spaces.first(where: { $0.id == spaceID }) else {
+            return localSettings.privacyMode == .allowRemote || localSettings.privacyMode == .advancedManual
+        }
+        if space.isSensitive { return false }
+        return space.remotePolicy == "allow_remote" || localSettings.privacyMode == .allowRemote || localSettings.privacyMode == .advancedManual
     }
 
     private func loadSelectedDraft() {
@@ -1205,31 +1641,39 @@ struct VaultRootView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: Binding(
+            get: { model.focusMode ? .detailOnly : .all },
+            set: { _ in }
+        )) {
             SidebarView()
-                .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 280)
+                .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 260)
         } content: {
             NoteListView()
-                .navigationSplitViewColumnWidth(min: 260, ideal: 320, max: 420)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 360)
         } detail: {
-            HStack(spacing: 0) {
-                EditorPane()
-                if model.showIntelligenceTray {
-                    Divider()
-                    IntelligenceTray()
-                        .frame(minWidth: 300, idealWidth: 340, maxWidth: 420)
-                }
-            }
+            MainDetailView()
         }
-        .sheet(isPresented: $model.showCommandPalette) {
-            CommandPaletteView()
-                .environmentObject(model)
-                .frame(width: 560, height: 420)
+        .tint(VaultDesign.Colors.accent(model.uiSettings.accentChoice))
+        .preferredColorScheme(model.preferredColorScheme)
+        .overlay {
+            if model.showCommandPalette {
+                CommandPaletteOverlay()
+                    .environmentObject(model)
+                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                    .zIndex(20)
+            }
         }
         .sheet(item: $model.editingObject) { object in
             ObjectEditView(object: object)
                 .environmentObject(model)
                 .frame(width: 480, height: 360)
+        }
+        .sheet(item: $model.remoteConfirmationRequest, onDismiss: {
+            model.resolveRemoteConfirmation(false)
+        }) { request in
+            RemoteContextConfirmationView(request: request)
+                .environmentObject(model)
+                .frame(width: 620, height: 560)
         }
         .sheet(isPresented: $model.showLocalIntelligenceSetup) {
             LocalIntelligenceSetupView()
@@ -1254,6 +1698,74 @@ struct VaultRootView: View {
         } message: {
             Text(model.errorMessage ?? "")
         }
+        .overlay(alignment: .bottomTrailing) {
+            VStack(alignment: .trailing, spacing: VaultDesign.Space.xs) {
+                ForEach(model.toastQueue) { toast in
+                    HStack(spacing: VaultDesign.Space.sm) {
+                        Text(toast.message)
+                            .font(.callout)
+                        Button {
+                            model.dismissToast(toast)
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss notification")
+                    }
+                    .padding(.horizontal, VaultDesign.Space.md)
+                    .padding(.vertical, VaultDesign.Space.sm)
+                    .vaultPanel()
+                    .transition(.opacity.combined(with: .move(edge: .trailing)))
+                    .task {
+                        try? await Task.sleep(nanoseconds: 2_800_000_000)
+                        model.dismissToast(toast)
+                    }
+                }
+            }
+            .padding(VaultDesign.Space.xl)
+        }
+    }
+}
+
+struct MainDetailView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        GeometryReader { proxy in
+            let overlayTray = proxy.size.width < 1_140
+            ZStack(alignment: .trailing) {
+                if model.showIntelligenceTray && !overlayTray {
+                    HStack(spacing: 0) {
+                        EditorPane()
+                        Divider()
+                        IntelligenceTray()
+                            .frame(minWidth: 340, idealWidth: 380, maxWidth: 420)
+                    }
+                } else {
+                    EditorPane()
+                }
+
+                if model.showIntelligenceTray && overlayTray {
+                    Color.black.opacity(0.08)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            model.showIntelligenceTray = false
+                        }
+                    IntelligenceTray()
+                        .frame(width: min(max(proxy.size.width * 0.42, 320), 420))
+                        .frame(maxHeight: .infinity)
+                        .background(VaultDesign.Colors.surfaceElevated)
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(VaultDesign.Colors.borderSubtle)
+                                .frame(width: 1)
+                        }
+                        .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.showIntelligenceTray)
+        }
     }
 }
 
@@ -1262,29 +1774,23 @@ struct SidebarView: View {
 
     var body: some View {
         List {
-            Section {
-                TextField("Search notes, objects, decisions, questions...", text: $model.searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        Task {
-                            await model.runSearch()
-                            model.showCommandPalette = true
-                        }
-                    }
-            }
-
-            Section("Notes") {
-                Button { model.selectFilter(.inbox) } label: { Label("Inbox", systemImage: "tray") }
-                Button { model.selectFilter(.pinned) } label: { Label("Pinned", systemImage: "pin") }
-                Button { model.selectFilter(.recent) } label: { Label("Recent", systemImage: "clock") }
-                Button { model.selectFilter(.trash) } label: { Label("Trash", systemImage: "trash") }
+            Section("Quick Access") {
+                sidebarButton("All Notes", systemImage: "tray.full", filter: .inbox)
+                sidebarButton("Recent", systemImage: "clock", filter: .recent)
+                sidebarButton("Pinned", systemImage: "pin", filter: .pinned)
+                sidebarButton("Trash", systemImage: "trash", filter: .trash)
             }
             .buttonStyle(.plain)
 
             Section("Spaces") {
                 if model.spaces.isEmpty {
-                    Text("No spaces yet")
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("No spaces yet")
+                        Text("Create a space to group notes by project or area.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
                 }
                 ForEach(model.spaces) { space in
                     Button {
@@ -1297,6 +1803,7 @@ struct SidebarView: View {
                     Task { await model.createSpace() }
                 } label: {
                     Label("New Space", systemImage: "folder.badge.plus")
+                        .foregroundStyle(.secondary)
                 }
             }
             .buttonStyle(.plain)
@@ -1322,12 +1829,30 @@ struct SidebarView: View {
                     Circle()
                         .fill(model.helperStatus.localizedCaseInsensitiveContains("ok") ? .green : .secondary)
                         .frame(width: 7, height: 7)
-                    Text(model.helperStatus)
+                    Text(localStatusLabel)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Spacer()
                 }
-                Button("Start Helper") {
+                .help(model.helperStatus)
+                Button {
                     Task { await model.startHelper() }
+                } label: {
+                    Label("Start Helper", systemImage: "play.circle")
+                        .font(.caption)
+                }
+            }
+        }
+        .navigationTitle("The Vault")
+        .toolbar {
+            ToolbarItemGroup {
+                VaultIconButton(title: "Command Palette", systemImage: "command") {
+                    model.commandPaletteMode = .command
+                    model.showCommandPalette = true
+                }
+                VaultIconButton(title: "Search", systemImage: "magnifyingglass") {
+                    model.commandPaletteMode = .search
+                    model.showCommandPalette = true
                 }
             }
         }
@@ -1342,6 +1867,30 @@ struct SidebarView: View {
             .padding()
         }
     }
+
+    private var localStatusLabel: String {
+        if model.localSettings.semanticSearchEnabled || model.localSettings.objectExtractionEnabled {
+            return model.helperStatus.localizedCaseInsensitiveContains("ok") ? "Local ready" : "Local paused"
+        }
+        return "Optional"
+    }
+
+    private func sidebarButton(_ title: String, systemImage: String, filter: SidebarFilter) -> some View {
+        Button {
+            model.selectFilter(filter)
+        } label: {
+            HStack {
+                Label(title, systemImage: systemImage)
+                Spacer()
+                if model.selectedFilter == filter {
+                    Image(systemName: "checkmark")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityLabel(title)
+    }
 }
 
 struct NoteListView: View {
@@ -1353,11 +1902,39 @@ struct NoteListView: View {
             set: { model.select(noteID: $0) }
         )) {
             if model.notes.isEmpty {
-                ContentUnavailableView("Create your first note", systemImage: "square.and.pencil")
+                VaultEmptyStateView(
+                    title: emptyTitle,
+                    message: emptyMessage,
+                    systemImage: "square.and.pencil",
+                    actionTitle: "New Note"
+                ) {
+                    Task { await model.createNote() }
+                }
+                .listRowSeparator(.hidden)
+                .frame(maxWidth: .infinity)
             } else {
                 ForEach(model.notes) { note in
                     NoteRow(note: note, objectCount: model.objectCounts[note.id] ?? 0)
                         .tag(Optional(note.id))
+                        .contextMenu {
+                            Button(note.pinned ? "Unpin Note" : "Pin Note") {
+                                model.select(noteID: note.id)
+                                Task { await model.setPinnedSelectedNote(!note.pinned) }
+                            }
+                            Button("Open Source Objects") {
+                                model.select(noteID: note.id)
+                                model.showIntelligenceTray = true
+                            }
+                            Divider()
+                            Button("Export Note") {
+                                model.select(noteID: note.id)
+                                Task { await model.exportSelectedNote() }
+                            }
+                            Button("Move to Trash", role: .destructive) {
+                                model.select(noteID: note.id)
+                                Task { await model.softDeleteSelectedNote() }
+                            }
+                        }
                 }
             }
         }
@@ -1369,6 +1946,8 @@ struct NoteListView: View {
                 } label: {
                     Image(systemName: "square.and.pencil")
                 }
+                .help("New Note")
+                .accessibilityLabel("New Note")
                 if model.selectedFilter == .trash {
                     Button {
                         Task { await model.restoreSelectedNote() }
@@ -1376,6 +1955,8 @@ struct NoteListView: View {
                         Image(systemName: "arrow.uturn.backward")
                     }
                     .disabled(model.selectedNoteID == nil)
+                    .help("Restore Note")
+                    .accessibilityLabel("Restore Note")
                 } else {
                     Button(role: .destructive) {
                         Task { await model.softDeleteSelectedNote() }
@@ -1383,6 +1964,8 @@ struct NoteListView: View {
                         Image(systemName: "trash")
                     }
                     .disabled(model.selectedNoteID == nil)
+                    .help("Move Note to Trash")
+                    .accessibilityLabel("Move Note to Trash")
                 }
 
                 Button {
@@ -1391,6 +1974,8 @@ struct NoteListView: View {
                     Image(systemName: "square.and.arrow.up")
                 }
                 .disabled(model.selectedNoteID == nil)
+                .help("Export Selected Note")
+                .accessibilityLabel("Export Selected Note")
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .vaultTextViewDidPasteImage)) { notification in
@@ -1403,6 +1988,51 @@ struct NoteListView: View {
             guard let url = notification.userInfo?["url"] as? URL else { return }
             Task { await model.attachDroppedFile(url) }
         }
+        .onDeleteCommand {
+            if model.selectedFilter == .trash {
+                Task { await model.restoreSelectedNote() }
+            } else {
+                Task { await model.softDeleteSelectedNote() }
+            }
+        }
+        .onMoveCommand { direction in
+            guard !model.notes.isEmpty else { return }
+            let current = model.selectedNoteID.flatMap { selected in model.notes.firstIndex { $0.id == selected } } ?? 0
+            switch direction {
+            case .up:
+                model.select(noteID: model.notes[max(current - 1, 0)].id)
+            case .down:
+                model.select(noteID: model.notes[min(current + 1, model.notes.count - 1)].id)
+            default:
+                break
+            }
+        }
+    }
+
+    private var emptyTitle: String {
+        switch model.selectedFilter {
+        case .trash:
+            return "Trash is empty"
+        case .space:
+            return "No notes here yet"
+        case .tag:
+            return "No tagged notes"
+        default:
+            return "Start with a note"
+        }
+    }
+
+    private var emptyMessage: String {
+        switch model.selectedFilter {
+        case .trash:
+            return "Deleted notes will appear here until restored or removed later."
+        case .space:
+            return "Start with a quick thought, draft, or source snippet."
+        case .tag:
+            return "Tag notes from the editor metadata row to collect them here."
+        default:
+            return "Capture a thought, draft an idea, or paste a source."
+        }
     }
 }
 
@@ -1414,7 +2044,7 @@ struct NoteRow: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(note.displayTitle)
-                    .font(.headline)
+                    .font(.callout.weight(.semibold))
                     .lineLimit(1)
                 if note.pinned {
                     Image(systemName: "pin.fill")
@@ -1425,18 +2055,22 @@ struct NoteRow: View {
                     Label("\(objectCount)", systemImage: "text.badge.checkmark")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .labelStyle(.titleAndIcon)
+                        .labelStyle(.iconOnly)
+                        .help("\(objectCount) source-grounded objects")
                 }
+                Spacer()
             }
             Text(note.preview.isEmpty ? "No additional text" : note.preview)
-                .font(.subheadline)
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
             Text(note.updatedAt, style: .relative)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, VaultDesign.Space.xs)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -1446,35 +2080,41 @@ struct EditorPane: View {
     var body: some View {
         VStack(spacing: 0) {
             if model.selectedNoteID == nil {
-                ContentUnavailableView("Create your first note", systemImage: "square.and.pencil")
+                VaultEmptyStateView(
+                    title: "Start with a note",
+                    message: "Capture a thought, draft an idea, or paste a source.",
+                    systemImage: "square.and.pencil",
+                    actionTitle: "New Note"
+                ) {
+                    Task { await model.createNote() }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HStack(spacing: 12) {
+                    if model.focusMode {
+                        VaultStatusBadge(text: "Focus", color: .secondary, systemImage: "rectangle.compress.vertical")
+                    }
                     Spacer()
-                    Button {
+                    VaultIconButton(title: (model.selectedNote?.pinned ?? false) ? "Unpin Note" : "Pin Note", systemImage: (model.selectedNote?.pinned ?? false) ? "pin.fill" : "pin") {
                         Task { await model.setPinnedSelectedNote(!(model.selectedNote?.pinned ?? false)) }
-                    } label: {
-                        Image(systemName: (model.selectedNote?.pinned ?? false) ? "pin.fill" : "pin")
                     }
-                    .buttonStyle(.borderless)
 
-                    Button {
+                    VaultIconButton(title: "Toggle Intelligence Tray", systemImage: "sparkle.magnifyingglass") {
                         model.showIntelligenceTray.toggle()
-                    } label: {
-                        Image(systemName: "sparkle.magnifyingglass")
                     }
-                    .buttonStyle(.borderless)
 
-                    Button {
+                    VaultIconButton(title: "Create Object from Selection", systemImage: "quote.opening") {
+                        Task { await model.createObjectFromSelection() }
+                    }
+
+                    VaultIconButton(title: "Note History", systemImage: "clock.arrow.circlepath") {
                         Task {
                             await model.loadNoteVersions()
                             model.showVersionHistory = true
                         }
-                    } label: {
-                        Image(systemName: "clock.arrow.circlepath")
                     }
-                    .buttonStyle(.borderless)
                 }
-                .padding(.horizontal, 32)
+                .padding(.horizontal, VaultDesign.Space.xxl)
                 .padding(.top, 14)
                 .padding(.bottom, 4)
 
@@ -1484,19 +2124,29 @@ struct EditorPane: View {
                         .onSubmit {
                             Task { await model.saveSelectedNoteTags() }
                         }
+                    Toggle("Sensitive", isOn: Binding(
+                        get: { model.selectedNote?.isSensitive ?? false },
+                        set: { value in
+                            Task { await model.setSelectedNoteSensitive(value) }
+                        }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .help("Sensitive notes always require explicit remote confirmation and are excluded from automatic remote allowances.")
                     Button {
                         Task { await model.saveSelectedNoteTags() }
                     } label: {
                         Image(systemName: "tag")
                     }
                     .buttonStyle(.borderless)
+                    .help("Save Tags")
+                    .accessibilityLabel("Save Tags")
                 }
-                .padding(.horizontal, 32)
+                .padding(.horizontal, VaultDesign.Space.xxl)
                 .padding(.bottom, 8)
 
                 if !model.attachments.isEmpty {
                     AttachmentStrip()
-                        .padding(.horizontal, 32)
+                        .padding(.horizontal, VaultDesign.Space.xxl)
                         .padding(.bottom, 8)
                 }
 
@@ -1514,23 +2164,46 @@ struct EditorPane: View {
                     onBodyChanged: { model.updateDraft(body: $0) },
                     onSelectionChanged: { model.updateEditorSelection($0) }
                 )
+
+                if model.uiSettings.showWordCount {
+                    HStack {
+                        Spacer()
+                        Text("\(model.wordCount) words")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, VaultDesign.Space.xxl)
+                    .padding(.vertical, VaultDesign.Space.xs)
+                }
             }
         }
         .toolbar {
             ToolbarItemGroup {
-                Button {
-                    Task { await model.analyzeSelectedNote() }
-                } label: {
-                    Label("Analyze Note", systemImage: "wand.and.stars")
+                if !model.focusMode {
+                    Button {
+                        Task { await model.analyzeSelectedNote() }
+                    } label: {
+                        Label("Analyze Note", systemImage: "wand.and.stars")
+                    }
+                    .disabled(model.selectedNoteID == nil)
+                    .help("Analyze Note")
+
+                    Button {
+                        Task { await model.attachImageToSelectedNote() }
+                    } label: {
+                        Label("Attach Image", systemImage: "paperclip")
+                    }
+                    .disabled(model.selectedNoteID == nil)
+                    .help("Attach Image")
                 }
-                .disabled(model.selectedNoteID == nil)
 
                 Button {
-                    Task { await model.attachImageToSelectedNote() }
+                    model.focusMode.toggle()
+                    Task { await model.saveSettings() }
                 } label: {
-                    Label("Attach Image", systemImage: "paperclip")
+                    Label(model.focusMode ? "Exit Focus Mode" : "Focus Mode", systemImage: model.focusMode ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
                 }
-                .disabled(model.selectedNoteID == nil)
+                .help(model.focusMode ? "Exit Focus Mode" : "Focus Mode")
             }
         }
     }
@@ -1541,7 +2214,7 @@ struct AttachmentStrip: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: VaultDesign.Space.xs) {
                 ForEach(model.attachments) { attachment in
                     Button {
                         model.openAttachment(attachment)
@@ -1550,6 +2223,7 @@ struct AttachmentStrip: View {
                             .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
+                    .help("Open attachment")
                 }
             }
         }
@@ -1559,144 +2233,196 @@ struct AttachmentStrip: View {
 
 struct IntelligenceTray: View {
     @EnvironmentObject private var model: AppModel
+    @State private var askDraft = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: VaultDesign.Space.md) {
             HStack {
                 Text("Intelligence")
-                    .font(.headline)
+                    .font(VaultDesign.Typography.heading)
                 Spacer()
-                Button {
+                VaultStatusBadge(text: model.localSettings.privacyMode == .localOnly ? "Local only" : "Ask remote", color: model.localSettings.privacyMode == .localOnly ? .green : .secondary)
+                VaultIconButton(title: "Close Intelligence Tray", systemImage: "xmark") {
                     model.showIntelligenceTray = false
-                } label: {
-                    Image(systemName: "xmark")
                 }
-                .buttonStyle(.borderless)
             }
 
-            Button {
-                Task { await model.analyzeSelectedNote() }
-            } label: {
-                Label("Analyze this note", systemImage: "wand.and.stars")
-            }
-            .buttonStyle(.bordered)
-
-            Menu {
-                ForEach(ProviderRegistry.descriptors) { provider in
-                    Button(provider.displayName) {
-                        Task { await model.askCurrentNote(provider: provider) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: VaultDesign.Space.lg) {
+                    VaultInspectorSection(title: "Current Note", detail: model.objects.isEmpty ? nil : "\(model.objects.count) objects") {
+                        if model.objects.isEmpty {
+                            Text("No objects found yet.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            objectSummary
+                        }
+                        Button {
+                            Task { await model.analyzeSelectedNote() }
+                        } label: {
+                            Label("Analyze note", systemImage: "wand.and.stars")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.selectedNoteID == nil)
                     }
-                }
-            } label: {
-                Label("Ask Current Note", systemImage: "text.bubble")
-            }
-            .disabled(model.selectedNoteID == nil)
 
-            Button {
-                model.prepareRewriteSelectedText()
-            } label: {
-                Label("Rewrite Selected Text", systemImage: "text.quote")
-            }
-            .buttonStyle(.bordered)
-            .disabled((model.editorState.selectedRange?.lengthUTF16 ?? 0) == 0)
-
-            Button {
-                Task {
-                    await model.loadNoteVersions()
-                    model.showVersionHistory = true
-                }
-            } label: {
-                Label("Note History", systemImage: "clock.arrow.circlepath")
-            }
-            .buttonStyle(.bordered)
-            .disabled(model.selectedNoteID == nil)
-
-            if !model.remoteAnswer.isEmpty {
-                Text(model.remoteAnswer)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(8)
-            }
-
-            if model.localSettings.semanticSearchEnabled {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Related Notes")
-                        .font(.subheadline.weight(.semibold))
-                    if model.searchResults.isEmpty {
-                        Text("Semantic search will enrich results after indexing.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(model.searchResults.prefix(3)) { result in
-                            Button {
-                                model.select(noteID: result.id)
-                            } label: {
-                                VStack(alignment: .leading) {
-                                    Text(result.title)
-                                    Text(result.snippet)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
+                    VaultInspectorSection(title: "Extracted Objects") {
+                        if model.objects.isEmpty {
+                            VaultEmptyStateView(
+                                title: model.localSettings.objectExtractionEnabled ? "No objects found" : "Local intelligence is optional",
+                                message: model.localSettings.objectExtractionEnabled ? "This note may not contain decisions, questions, or concepts yet." : "The Vault works as a notes app without it. Install local models to extract objects offline.",
+                                systemImage: "text.badge.checkmark",
+                                actionTitle: model.localSettings.objectExtractionEnabled ? nil : "Install"
+                            ) {
+                                model.showLocalIntelligenceSetup = true
+                            }
+                            .frame(maxWidth: .infinity)
+                        } else {
+                            LazyVStack(alignment: .leading, spacing: VaultDesign.Space.sm) {
+                                ForEach(model.objects) { object in
+                                    ObjectCard(object: object)
                                 }
                             }
-                            .buttonStyle(.plain)
                         }
                     }
-                }
-            }
 
-            Divider()
-
-            if model.objects.isEmpty {
-                ContentUnavailableView("No source-grounded objects detected in this note yet.", systemImage: "text.badge.checkmark")
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(model.objects) { object in
-                            ObjectCard(object: object)
+                    VaultInspectorSection(title: "Related Notes") {
+                        if model.localSettings.semanticSearchEnabled {
+                            if model.searchResults.isEmpty {
+                                Text("Related notes will appear after indexing.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(model.searchResults.prefix(3)) { result in
+                                    Button {
+                                        model.select(noteID: result.id)
+                                    } label: {
+                                        VaultCommandResultRow(title: result.title, subtitle: "Related by meaning", systemImage: "doc.text.magnifyingglass", isSelected: false)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        } else {
+                            Text("Semantic search is not installed. Keyword notes still work normally.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
-                }
-            }
 
-            Spacer()
+                    VaultInspectorSection(title: "Ask This Note") {
+                        TextField("Ask this note...", text: $askDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                Task { await askDefaultProvider() }
+                            }
+                        HStack {
+                            Menu {
+                                ForEach(ProviderRegistry.descriptors) { provider in
+                                    Button(provider.displayName) {
+                                        Task { await model.askCurrentNote(provider: provider) }
+                                    }
+                                    .disabled(!model.isProviderEnabled(provider))
+                                }
+                            } label: {
+                                Label("Choose provider", systemImage: "text.bubble")
+                            }
+                            .disabled(model.selectedNoteID == nil)
+
+                            Button {
+                                model.prepareRewriteSelectedText()
+                            } label: {
+                                Label("Rewrite selection", systemImage: "text.quote")
+                            }
+                            .disabled((model.editorState.selectedRange?.lengthUTF16 ?? 0) == 0)
+                        }
+                        if !model.remoteAnswer.isEmpty {
+                            Text(model.remoteAnswer)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(10)
+                                .padding(VaultDesign.Space.sm)
+                                .background(VaultDesign.Colors.surfacePrimary, in: RoundedRectangle(cornerRadius: VaultDesign.Radius.medium, style: .continuous))
+                        }
+                    }
+
+                    Button {
+                        Task {
+                            await model.loadNoteVersions()
+                            model.showVersionHistory = true
+                        }
+                    } label: {
+                        Label("Note History", systemImage: "clock.arrow.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.selectedNoteID == nil)
+                }
+                .padding(.bottom, VaultDesign.Space.xl)
+            }
         }
-        .padding(18)
+        .padding(VaultDesign.Space.md)
+        .onExitCommand {
+            model.showIntelligenceTray = false
+        }
         .task {
             await model.loadObjects()
         }
+    }
+
+    private var objectSummary: some View {
+        let grouped = Dictionary(grouping: model.objects, by: \.type)
+        return VStack(alignment: .leading, spacing: VaultDesign.Space.xs) {
+            ForEach(VaultObjectType.allCases.filter { grouped[$0]?.isEmpty == false }, id: \.self) { type in
+                HStack {
+                    VaultObjectTypeBadge(type: type)
+                    Spacer()
+                    Text("\(grouped[type]?.count ?? 0)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func askDefaultProvider() async {
+        let provider = ProviderRegistry.descriptors.first { $0.id == "local_helper" } ?? ProviderRegistry.descriptors[0]
+        await model.askCurrentNote(provider: provider)
+        askDraft = ""
     }
 }
 
 struct ObjectCard: View {
     @EnvironmentObject private var model: AppModel
     let object: VaultObject
+    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: VaultDesign.Space.xs) {
             HStack {
-                Text(object.type.rawValue.capitalized)
-                    .font(.caption)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                VaultObjectTypeBadge(type: object.type)
                 Spacer()
-                Text(object.status.rawValue)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                statusBadge
             }
             Text(object.title)
-                .font(.headline)
+                .font(.callout.weight(.semibold))
                 .lineLimit(2)
-            Text(object.summary.isEmpty ? object.sourceQuote : object.summary)
-                .font(.subheadline)
+
+            Text("\"\(object.sourceQuote)\"")
+                .font(.caption)
                 .foregroundStyle(.secondary)
-                .lineLimit(4)
+                .lineLimit(expanded ? 6 : 3)
+
+            if expanded && !object.summary.isEmpty {
+                Text(object.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(6)
+            }
 
             HStack {
                 Button("Accept") {
                     Task { await model.acceptObject(object) }
                 }
+                .disabled(object.status == .accepted)
                 Button("Edit") {
                     model.editingObject = object
                 }
@@ -1709,8 +2435,32 @@ struct ObjectCard: View {
             }
             .buttonStyle(.borderless)
         }
-        .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .padding(VaultDesign.Space.sm)
+        .vaultPanel()
+        .onTapGesture {
+            expanded.toggle()
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(object.type.rawValue.capitalized), \(object.status.rawValue), \(object.title), source quote available")
+    }
+
+    private var statusBadge: some View {
+        switch object.status {
+        case .proposed:
+            return VaultStatusBadge(text: "Proposed", color: .secondary)
+        case .accepted:
+            return VaultStatusBadge(text: "Accepted", color: .green, systemImage: "checkmark")
+        case .edited:
+            return VaultStatusBadge(text: "Edited", color: .blue, systemImage: "pencil")
+        case .stale:
+            return VaultStatusBadge(text: "Stale", color: .orange, systemImage: "exclamationmark.triangle")
+        case .dismissed:
+            return VaultStatusBadge(text: "Dismissed", color: .secondary)
+        case .merged:
+            return VaultStatusBadge(text: "Merged", color: .teal)
+        case .invalid:
+            return VaultStatusBadge(text: "Source missing", color: .red, systemImage: "xmark.octagon")
+        }
     }
 }
 
@@ -1779,7 +2529,15 @@ struct NoteVersionHistoryView: View {
             }
 
             if model.noteVersions.isEmpty {
-                ContentUnavailableView("No snapshots yet", systemImage: "clock")
+                VaultEmptyStateView(
+                    title: "No snapshots yet",
+                    message: "Manual and recovery snapshots will appear here.",
+                    systemImage: "clock",
+                    actionTitle: "Snapshot"
+                ) {
+                    Task { await model.createManualSnapshot() }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(model.noteVersions) { version in
                     VStack(alignment: .leading, spacing: 6) {
@@ -1846,7 +2604,7 @@ struct RewriteProposalView: View {
                             .textSelection(.enabled)
                             .padding(10)
                     }
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                    .background(VaultDesign.Colors.surfacePrimary, in: RoundedRectangle(cornerRadius: VaultDesign.Radius.medium, style: .continuous))
                 }
                 VStack(alignment: .leading) {
                     Text("Proposed")
@@ -1856,7 +2614,7 @@ struct RewriteProposalView: View {
                         .font(.body)
                         .scrollContentBackground(.hidden)
                         .padding(6)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                        .background(VaultDesign.Colors.surfacePrimary, in: RoundedRectangle(cornerRadius: VaultDesign.Radius.medium, style: .continuous))
                 }
             }
 
@@ -1878,83 +2636,284 @@ struct RewriteProposalView: View {
     }
 }
 
-struct CommandPaletteView: View {
+struct CommandPaletteItem: Identifiable {
+    enum Section: String, CaseIterable {
+        case notes = "Notes"
+        case objects = "Objects"
+        case actions = "Actions"
+        case settings = "Settings"
+        case providers = "Providers"
+    }
+
+    let id: String
+    let section: Section
+    let title: String
+    let subtitle: String?
+    let systemImage: String
+    let action: () -> Void
+}
+
+struct CommandPaletteOverlay: View {
     @EnvironmentObject private var model: AppModel
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @FocusState private var searchFocused: Bool
+    @State private var selectedID: String?
 
     var body: some View {
-        VStack(spacing: 12) {
-            TextField("Search notes, objects, actions...", text: $model.searchText)
-                .textFieldStyle(.roundedBorder)
-                .onChange(of: model.searchText) {
-                    Task { await model.runSearch() }
+        ZStack(alignment: .top) {
+            Color.black.opacity(0.16)
+                .ignoresSafeArea()
+                .onTapGesture { close() }
+
+            VStack(spacing: 0) {
+                HStack(spacing: VaultDesign.Space.sm) {
+                    Image(systemName: model.commandPaletteMode == .search ? "magnifyingglass" : "command")
+                        .foregroundStyle(.secondary)
+                    TextField(placeholder, text: $model.searchText)
+                        .textFieldStyle(.plain)
+                        .font(.title3)
+                        .focused($searchFocused)
+                        .onSubmit { activateSelected() }
+                        .onChange(of: model.searchText) {
+                            Task { await model.runSearch() }
+                            selectedID = nil
+                        }
                 }
-                .padding([.top, .horizontal])
+                .padding(VaultDesign.Space.md)
 
-            List {
-            Button {
-                Task { await model.createNote() }
-                dismiss()
-            } label: {
-                Label("New Note", systemImage: "square.and.pencil")
-            }
-
-                Button {
-                    model.prepareRewriteSelectedText()
-                    dismiss()
-                } label: {
-                    Label("Rewrite Selected Text", systemImage: "text.quote")
-                }
-                .disabled((model.editorState.selectedRange?.lengthUTF16 ?? 0) == 0)
-
-                Button {
-                    Task {
-                        await model.loadNoteVersions()
-                        model.showVersionHistory = true
-                    }
-                    dismiss()
-                } label: {
-                    Label("Note History", systemImage: "clock.arrow.circlepath")
-                }
-
-                Button {
-                    model.showIntelligenceTray.toggle()
-                    dismiss()
-                } label: {
-                    Label("Toggle Intelligence Tray", systemImage: "sidebar.right")
-                }
-
-                Button {
-                    Task { await model.importMarkdownFiles() }
-                    dismiss()
-                } label: {
-                    Label("Import Markdown Files", systemImage: "square.and.arrow.down")
-                }
-
-                Button {
-                    Task { await model.exportSelectedNote() }
-                    dismiss()
-                } label: {
-                    Label("Export Selected Note", systemImage: "square.and.arrow.up")
-                }
-                .disabled(model.selectedNoteID == nil)
-
-                ForEach(model.searchResults) { result in
-                    Button {
-                        model.select(noteID: result.id)
-                        dismiss()
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text(result.title)
-                            Text(result.snippet)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+                if model.commandPaletteMode == .search {
+                    Picker("Search Filter", selection: $model.selectedSearchFilter) {
+                        ForEach(VaultSearchFilter.allCases) { filter in
+                            Text(filter.rawValue).tag(filter)
                         }
                     }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, VaultDesign.Space.md)
+                    .padding(.bottom, VaultDesign.Space.sm)
+                    .onChange(of: model.selectedSearchFilter) {
+                        Task { await model.runSearch() }
+                    }
+                }
+
+                Divider()
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: VaultDesign.Space.sm) {
+                        ForEach(CommandPaletteItem.Section.allCases, id: \.self) { section in
+                            let sectionItems = items.filter { $0.section == section }
+                            if !sectionItems.isEmpty {
+                                VaultSectionHeader(title: section.rawValue)
+                                    .padding(.horizontal, VaultDesign.Space.md)
+                                    .padding(.top, VaultDesign.Space.xs)
+                                ForEach(sectionItems) { item in
+                                    Button {
+                                        item.action()
+                                    } label: {
+                                        VaultCommandResultRow(
+                                            title: item.title,
+                                            subtitle: item.subtitle,
+                                            systemImage: item.systemImage,
+                                            isSelected: selectedID == item.id
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .onHover { hovering in
+                                        if hovering { selectedID = item.id }
+                                    }
+                                }
+                            }
+                        }
+
+                        if items.isEmpty {
+                            VaultEmptyStateView(
+                                title: "No results",
+                                message: "Try another query or create a new note.",
+                                systemImage: "magnifyingglass",
+                                actionTitle: "New Note"
+                            ) {
+                                Task { await model.createNote() }
+                                close()
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .padding(VaultDesign.Space.sm)
+                }
+                .frame(maxHeight: 460)
+            }
+            .frame(width: 620)
+            .background {
+                RoundedRectangle(cornerRadius: VaultDesign.Radius.overlay, style: .continuous)
+                    .fill(reduceTransparency ? AnyShapeStyle(VaultDesign.Colors.surfaceElevated) : AnyShapeStyle(.regularMaterial))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: VaultDesign.Radius.overlay, style: .continuous)
+                    .stroke(VaultDesign.Colors.borderStrong)
+            }
+            .shadow(color: .black.opacity(0.18), radius: 24, x: 0, y: 18)
+            .padding(.top, 72)
+            .onAppear {
+                searchFocused = true
+                if selectedID == nil {
+                    selectedID = items.first?.id
+                }
+            }
+            .onExitCommand { close() }
+            .onMoveCommand { direction in
+                switch direction {
+                case .down:
+                    moveSelection(1)
+                case .up:
+                    moveSelection(-1)
+                default:
+                    break
                 }
             }
         }
+    }
+
+    private var placeholder: String {
+        switch model.commandPaletteMode {
+        case .command:
+            return "Search notes, objects, actions..."
+        case .quickOpen:
+            return "Open note..."
+        case .search:
+            return "Search all notes and objects..."
+        }
+    }
+
+    private var items: [CommandPaletteItem] {
+        var output: [CommandPaletteItem] = []
+        let query = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if query.isEmpty {
+            output.append(contentsOf: actionItems)
+        }
+        output.append(contentsOf: noteItems(query: query))
+        output.append(contentsOf: objectItems(query: query))
+        if model.commandPaletteMode != .quickOpen {
+            output.append(contentsOf: settingItems(query: query))
+            output.append(contentsOf: providerItems(query: query))
+            if !query.isEmpty {
+                output.append(contentsOf: actionItems.filter { $0.title.lowercased().contains(query) || ($0.subtitle?.lowercased().contains(query) ?? false) })
+            }
+        }
+        return output
+    }
+
+    private var actionItems: [CommandPaletteItem] {
+        [
+            CommandPaletteItem(id: "action-new-note", section: .actions, title: "New Note", subtitle: "Create a note in the current space or Inbox", systemImage: "square.and.pencil") {
+                Task { await model.createNote() }
+                close()
+            },
+            CommandPaletteItem(id: "action-create-object", section: .actions, title: "Create Object from Selection", subtitle: "Use the selected text as an accepted source quote", systemImage: "quote.opening") {
+                Task { await model.createObjectFromSelection() }
+                close()
+            },
+            CommandPaletteItem(id: "action-rewrite-selection", section: .actions, title: "Rewrite Selected Text", subtitle: "Prepare a proposal without changing the note", systemImage: "text.quote") {
+                model.prepareRewriteSelectedText()
+                close()
+            },
+            CommandPaletteItem(id: "action-toggle-tray", section: .actions, title: "Toggle Intelligence Tray", subtitle: "Show source-grounded objects and related notes", systemImage: "sidebar.right") {
+                model.showIntelligenceTray.toggle()
+                close()
+            },
+            CommandPaletteItem(id: "action-focus", section: .actions, title: model.focusMode ? "Exit Focus Mode" : "Focus Mode", subtitle: "Keep the editor primary", systemImage: "rectangle.compress.vertical") {
+                model.focusMode.toggle()
+                Task { await model.saveSettings() }
+                close()
+            },
+            CommandPaletteItem(id: "action-import", section: .actions, title: "Import Markdown Files", subtitle: "Import files or a folder", systemImage: "square.and.arrow.down") {
+                Task { await model.importMarkdownFiles() }
+                close()
+            },
+            CommandPaletteItem(id: "action-export", section: .actions, title: "Export Selected Note", subtitle: "Write the current note as Markdown", systemImage: "square.and.arrow.up") {
+                Task { await model.exportSelectedNote() }
+                close()
+            }
+        ]
+    }
+
+    private func noteItems(query: String) -> [CommandPaletteItem] {
+        let source = query.isEmpty ? model.notes.prefix(5).map { $0 } : model.searchResults.filter { $0.kind == .note }.map { result in
+            model.notes.first(where: { $0.id == result.id }) ?? Note(id: result.id, title: result.title, body: result.snippet)
+        }
+        return source.map { note in
+            CommandPaletteItem(id: "note-\(note.id)", section: .notes, title: note.displayTitle, subtitle: note.preview, systemImage: "doc.text") {
+                model.select(noteID: note.id)
+                close()
+            }
+        }
+    }
+
+    private func objectItems(query: String) -> [CommandPaletteItem] {
+        let localObjects = model.objects
+            .filter { query.isEmpty || $0.title.lowercased().contains(query) || $0.sourceQuote.lowercased().contains(query) }
+            .prefix(8)
+            .map { object in
+                CommandPaletteItem(id: "object-\(object.id)", section: .objects, title: "\(object.type.rawValue.capitalized): \(object.title)", subtitle: object.sourceQuote, systemImage: "text.badge.checkmark") {
+                    model.openSource(for: object)
+                    close()
+                }
+            }
+        let searchObjects = model.searchResults
+            .filter { $0.kind == .object }
+            .map { result in
+                CommandPaletteItem(id: "search-object-\(result.id)", section: .objects, title: result.title, subtitle: result.snippet, systemImage: "text.badge.checkmark") {
+                    Task { await model.openSourceForObjectID(result.id) }
+                    close()
+                }
+            }
+        var seen: Set<String> = []
+        return (localObjects + searchObjects).filter { item in
+            if seen.contains(item.id) { return false }
+            seen.insert(item.id)
+            return true
+        }
+    }
+
+    private func settingItems(query: String) -> [CommandPaletteItem] {
+        VaultSettingsTab.allCases
+            .filter { query.isEmpty ? false : $0.rawValue.lowercased().contains(query) }
+            .map { tab in
+                CommandPaletteItem(id: "setting-\(tab.id)", section: .settings, title: tab.rawValue, subtitle: "Open Settings", systemImage: tab.systemImage) {
+                    model.selectedSettingsTab = tab
+                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                    close()
+                }
+            }
+    }
+
+    private func providerItems(query: String) -> [CommandPaletteItem] {
+        guard !query.isEmpty else { return [] }
+        return ProviderRegistry.descriptors
+            .filter { $0.displayName.lowercased().contains(query) }
+            .map { provider in
+                CommandPaletteItem(id: "provider-\(provider.id)", section: .providers, title: provider.displayName, subtitle: provider.capabilities.supportsOffline ? "Local provider" : "Remote provider, confirmation required", systemImage: provider.capabilities.supportsOffline ? "cpu" : "network") {
+                    model.selectedSettingsTab = .providers
+                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                    close()
+                }
+            }
+    }
+
+    private func moveSelection(_ delta: Int) {
+        let all = items
+        guard !all.isEmpty else { return }
+        let currentIndex = selectedID.flatMap { id in all.firstIndex { $0.id == id } } ?? 0
+        let next = min(max(currentIndex + delta, 0), all.count - 1)
+        selectedID = all[next].id
+    }
+
+    private func activateSelected() {
+        let all = items
+        let item = selectedID.flatMap { id in all.first { $0.id == id } } ?? all.first
+        item?.action()
+    }
+
+    private func close() {
+        model.showCommandPalette = false
     }
 }
 
@@ -2050,21 +3009,151 @@ struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        TabView {
-            EditorSettingsView()
-                .tabItem {
-                    Label("Editor", systemImage: "text.cursor")
+        NavigationSplitView {
+            List(VaultSettingsTab.allCases, selection: $model.selectedSettingsTab) { tab in
+                Label(tab.rawValue, systemImage: tab.systemImage)
+                    .tag(tab)
+            }
+            .navigationTitle("Settings")
+            .navigationSplitViewColumnWidth(210)
+        } detail: {
+            ScrollView {
+                VStack(alignment: .leading, spacing: VaultDesign.Space.lg) {
+                    Text(model.selectedSettingsTab.rawValue)
+                        .font(.title2.weight(.semibold))
+                    selectedPane
                 }
-            LocalIntelligenceSettingsView()
-                .tabItem {
-                    Label("Local Intelligence", systemImage: "cpu")
-                }
-            ProviderSettingsView()
-                .tabItem {
-                    Label("Providers", systemImage: "network")
-                }
+                .padding(VaultDesign.Space.xl)
+                .frame(maxWidth: 760, alignment: .leading)
+            }
         }
-        .padding()
+        .task {
+            await model.loadProviderRuns()
+        }
+    }
+
+    @ViewBuilder
+    private var selectedPane: some View {
+        switch model.selectedSettingsTab {
+        case .general:
+            GeneralSettingsView()
+        case .appearance:
+            AppearanceSettingsView()
+        case .editor:
+            EditorSettingsView()
+        case .search:
+            SearchSettingsView()
+        case .localIntelligence:
+            LocalIntelligenceSettingsView()
+        case .providers:
+            ProviderSettingsView()
+        case .privacy:
+            PrivacySettingsView()
+        case .advanced:
+            AdvancedSettingsView()
+        }
+    }
+}
+
+struct SettingsGroup<Content: View>: View {
+    var title: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        GroupBox(title) {
+            VStack(alignment: .leading, spacing: VaultDesign.Space.md) {
+                content
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, VaultDesign.Space.xs)
+        }
+    }
+}
+
+struct GeneralSettingsView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        SettingsGroup(title: "Startup") {
+            Toggle("Open last note on launch", isOn: Binding(
+                get: { model.generalSettings.openLastNoteOnLaunch },
+                set: {
+                    model.generalSettings.openLastNoteOnLaunch = $0
+                    Task { await model.saveSettings() }
+                }
+            ))
+            Picker("Default new note location", selection: Binding(
+                get: { model.generalSettings.defaultNewNoteLocation },
+                set: {
+                    model.generalSettings.defaultNewNoteLocation = $0
+                    Task { await model.saveSettings() }
+                }
+            )) {
+                Text("Inbox").tag("inbox")
+                Text("Current Space").tag("current_scope")
+            }
+            TextField("Global quick capture shortcut", text: Binding(
+                get: { model.generalSettings.globalQuickCaptureShortcut },
+                set: {
+                    model.generalSettings.globalQuickCaptureShortcut = $0
+                    Task { await model.saveSettings() }
+                }
+            ))
+            .textFieldStyle(.roundedBorder)
+            Button("Import Markdown Files") {
+                Task { await model.importMarkdownFiles() }
+            }
+        }
+    }
+}
+
+struct AppearanceSettingsView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        SettingsGroup(title: "Appearance") {
+            Picker("Theme", selection: Binding(
+                get: { model.uiSettings.appearanceMode },
+                set: {
+                    model.uiSettings.appearanceMode = $0
+                    Task { await model.saveSettings() }
+                }
+            )) {
+                Text("System").tag(VaultAppearanceMode.system)
+                Text("Light").tag(VaultAppearanceMode.light)
+                Text("Dark").tag(VaultAppearanceMode.dark)
+            }
+            Picker("Accent", selection: Binding(
+                get: { model.uiSettings.accentChoice },
+                set: {
+                    model.uiSettings.accentChoice = $0
+                    Task { await model.saveSettings() }
+                }
+            )) {
+                Text("Blue").tag(VaultAccentChoice.blue)
+                Text("Indigo").tag(VaultAccentChoice.indigo)
+                Text("Graphite").tag(VaultAccentChoice.graphite)
+            }
+            Picker("Editor Width", selection: Binding(
+                get: { model.editorPreferences.lineWidth },
+                set: {
+                    model.editorPreferences.lineWidth = $0
+                    model.uiSettings.editorLineWidth = $0
+                    Task { await model.saveSettings() }
+                }
+            )) {
+                Text("Narrow").tag(680.0)
+                Text("Comfortable").tag(740.0)
+                Text("Wide").tag(860.0)
+            }
+            Toggle("Focus mode", isOn: Binding(
+                get: { model.focusMode },
+                set: {
+                    model.focusMode = $0
+                    Task { await model.saveSettings() }
+                }
+            ))
+        }
     }
 }
 
@@ -2072,8 +3161,8 @@ struct EditorSettingsView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        Form {
-            Section("Writing Surface") {
+        VStack(alignment: .leading, spacing: VaultDesign.Space.lg) {
+            SettingsGroup(title: "Writing Surface") {
                 Slider(value: Binding(
                     get: { model.editorPreferences.fontSize },
                     set: {
@@ -2108,9 +3197,16 @@ struct EditorSettingsView: View {
                     Text("Comfortable").tag(1.25)
                     Text("Spacious").tag(1.4)
                 }
+                Toggle("Show word count", isOn: Binding(
+                    get: { model.uiSettings.showWordCount },
+                    set: {
+                        model.uiSettings.showWordCount = $0
+                        Task { await model.saveSettings() }
+                    }
+                ))
             }
 
-            Section("Native Text") {
+            SettingsGroup(title: "Native Text") {
                 Toggle("Spellcheck", isOn: Binding(
                     get: { model.editorPreferences.spellcheckEnabled },
                     set: {
@@ -2138,15 +3234,52 @@ struct EditorSettingsView: View {
     }
 }
 
+struct SearchSettingsView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        SettingsGroup(title: "Search") {
+            Toggle("Keyword search enabled", isOn: Binding(
+                get: { model.searchSettings.keywordSearchEnabled },
+                set: {
+                    model.searchSettings.keywordSearchEnabled = $0
+                    Task { await model.saveSettings() }
+                }
+            ))
+            Toggle("Show result reasons", isOn: Binding(
+                get: { model.searchSettings.showResultReasons },
+                set: {
+                    model.searchSettings.showResultReasons = $0
+                    Task { await model.saveSettings() }
+                }
+            ))
+            LabeledContent("Semantic Search", value: model.localSettings.semanticSearchEnabled ? "Enabled" : "Not installed")
+            Button("Build Fallback Semantic Index") {
+                Task { await model.rebuildSemanticIndex() }
+            }
+            Button("Open Search") {
+                model.commandPaletteMode = .search
+                model.showCommandPalette = true
+            }
+        }
+    }
+}
+
 struct LocalIntelligenceSettingsView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        Form {
-            Section("Semantic Search") {
+        VStack(alignment: .leading, spacing: VaultDesign.Space.lg) {
+            SettingsGroup(title: "Local Intelligence") {
+                Text("Local intelligence is optional. Notes, editing, and keyword search work without models.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 LabeledContent("Status", value: model.localSettings.semanticSearchEnabled ? "Enabled" : "Not installed")
                 LabeledContent("Helper", value: model.helperStatus)
-                LabeledContent("Runtime", value: model.helperRuntime)
+                LabeledContent("Disk usage", value: model.diskUsageText)
+                Button("Refresh Disk Usage") {
+                    model.refreshDiskUsage()
+                }
                 Toggle("Enable semantic search", isOn: Binding(
                     get: { model.localSettings.semanticSearchEnabled },
                     set: {
@@ -2154,8 +3287,6 @@ struct LocalIntelligenceSettingsView: View {
                         Task { await model.saveSettings() }
                     }
                 ))
-                Button("Rebuild Index") {}
-                    .disabled(true)
                 Button("Build Fallback Semantic Index") {
                     Task { await model.rebuildSemanticIndex() }
                 }
@@ -2169,7 +3300,21 @@ struct LocalIntelligenceSettingsView: View {
                 }
             }
 
-            Section("Model Packs") {
+            SettingsGroup(title: "Object Extraction") {
+                LabeledContent("Status", value: model.localSettings.objectExtractionEnabled ? "Enabled" : "Not installed")
+                Toggle("Enable object extraction", isOn: Binding(
+                    get: { model.localSettings.objectExtractionEnabled },
+                    set: {
+                        model.localSettings.objectExtractionEnabled = $0
+                        Task { await model.saveSettings() }
+                    }
+                ))
+                Button("Analyze Current Note") {
+                    Task { await model.analyzeSelectedNote() }
+                }
+            }
+
+            SettingsGroup(title: "Model Packs") {
                 if model.helperModels.isEmpty {
                     Button("Load Model Registry") {
                         Task {
@@ -2216,35 +3361,6 @@ struct LocalIntelligenceSettingsView: View {
                     }
                 }
             }
-
-            Section("Object Extraction") {
-                LabeledContent("Status", value: model.localSettings.objectExtractionEnabled ? "Enabled" : "Not installed")
-                Toggle("Enable object extraction", isOn: Binding(
-                    get: { model.localSettings.objectExtractionEnabled },
-                    set: {
-                        model.localSettings.objectExtractionEnabled = $0
-                        Task { await model.saveSettings() }
-                    }
-                ))
-                Button("Analyze Notes") {
-                    Task { await model.analyzeSelectedNote() }
-                }
-            }
-
-            Section("Privacy") {
-                Picker("Remote provider mode", selection: Binding(
-                    get: { model.localSettings.privacyMode },
-                    set: {
-                        model.localSettings.privacyMode = $0
-                        Task { await model.saveSettings() }
-                    }
-                )) {
-                    Text("Ask Before Sending").tag(PrivacyMode.askBeforeSending)
-                    Text("Local Only").tag(PrivacyMode.localOnly)
-                    Text("Allowed for Current Space").tag(PrivacyMode.allowedForCurrentSpace)
-                    Text("Advanced Manual").tag(PrivacyMode.advancedManual)
-                }
-            }
         }
     }
 }
@@ -2253,9 +3369,15 @@ struct ProviderSettingsView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        List(ProviderRegistry.descriptors) { provider in
-            ProviderCard(provider: provider)
-                .environmentObject(model)
+        VStack(alignment: .leading, spacing: VaultDesign.Space.md) {
+            Text("External providers can receive note context when you explicitly use them. The Vault will not send notes silently.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            ForEach(ProviderRegistry.descriptors) { provider in
+                ProviderCard(provider: provider)
+                    .environmentObject(model)
+                    .vaultPanel()
+            }
         }
     }
 }
@@ -2264,20 +3386,78 @@ struct ProviderCard: View {
     @EnvironmentObject private var model: AppModel
     let provider: ProviderDescriptor
     @State private var apiKey = ""
+    @State private var configuration: VaultProviderConfiguration
+
+    init(provider: ProviderDescriptor) {
+        self.provider = provider
+        self._configuration = State(initialValue: VaultProviderConfiguration(
+            providerID: provider.id,
+            enabled: provider.capabilities.supportsOffline,
+            defaultModel: provider.defaultModel
+        ))
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: VaultDesign.Space.sm) {
             HStack {
                 Text(provider.displayName)
                     .font(.headline)
                 Spacer()
-                Text(provider.requiresAPIKey ? (apiKey.isEmpty ? "Not configured" : "Ready") : "Ready")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VaultStatusBadge(
+                    text: statusText,
+                    color: statusColor
+                )
             }
             Text("Default model: \(provider.defaultModel)")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+            HStack {
+                capability("Chat", provider.capabilities.supportsGeneration)
+                capability("Structured", provider.capabilities.supportsStructuredOutput)
+                capability("Embeddings", provider.capabilities.supportsEmbeddings)
+                capability("Streaming", provider.capabilities.supportsStreaming)
+                capability("Tools", provider.capabilities.supportsToolUse)
+            }
+            Toggle("Enabled", isOn: Binding(
+                get: { configuration.enabled || provider.capabilities.supportsOffline },
+                set: {
+                    configuration.enabled = $0
+                    model.updateProviderConfiguration(configuration)
+                }
+            ))
+            .disabled(provider.capabilities.supportsOffline)
+
+            TextField("Default model", text: Binding(
+                get: { configuration.defaultModel },
+                set: { configuration.defaultModel = $0 }
+            ))
+            .textFieldStyle(.roundedBorder)
+
+            if needsBaseURL {
+                TextField("Base URL", text: Binding(
+                    get: { configuration.baseURL },
+                    set: { configuration.baseURL = $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+            }
+
+            if provider.id == "cli" {
+                TextField("Command path", text: Binding(
+                    get: { configuration.cliCommand },
+                    set: { configuration.cliCommand = $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+                TextField("Arguments", text: Binding(
+                    get: { configuration.cliArguments },
+                    set: { configuration.cliArguments = $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+                Stepper("Timeout: \(configuration.cliTimeoutMilliseconds / 1_000)s", value: Binding(
+                    get: { configuration.cliTimeoutMilliseconds },
+                    set: { configuration.cliTimeoutMilliseconds = $0 }
+                ), in: 5_000...300_000, step: 5_000)
+            }
+
             if provider.requiresAPIKey {
                 SecureField("API key stored in Keychain", text: $apiKey)
                     .textFieldStyle(.roundedBorder)
@@ -2295,47 +3475,220 @@ struct ProviderCard: View {
                 }
             }
             HStack {
+                Button("Save Provider") {
+                    if configuration.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        configuration.defaultModel = provider.defaultModel
+                    }
+                    model.updateProviderConfiguration(configuration)
+                    model.showToast("\(provider.displayName) settings saved")
+                }
                 Button("Test Connection") {
                     Task { await model.testProvider(provider) }
                 }
                 Button("Ask Current Note") {
                     Task { await model.askCurrentNote(provider: provider) }
                 }
-                .disabled(model.selectedNoteID == nil)
+                .disabled(model.selectedNoteID == nil || !model.isProviderEnabled(provider))
             }
             if let status = model.providerTestStatus[provider.id] {
                 Text(status)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if !model.remoteAnswer.isEmpty {
-                Text(model.remoteAnswer)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(4)
-            }
         }
-        .padding(.vertical, 8)
+        .padding(VaultDesign.Space.sm)
         .task {
             apiKey = model.providerKey(providerID: provider.id)
+            configuration = model.providerConfiguration(for: provider)
+        }
+    }
+
+    private func capability(_ title: String, _ enabled: Bool) -> some View {
+        VaultStatusBadge(text: title, color: enabled ? .secondary : .gray.opacity(0.55), systemImage: enabled ? "checkmark" : nil)
+    }
+
+    private var needsBaseURL: Bool {
+        ["openai", "openrouter", "deepseek", "moonshot_kimi", "alibaba_qwen", "custom_openai_compatible", "local_openai_compatible"].contains(provider.id)
+    }
+
+    private var statusText: String {
+        if !configuration.enabled && !provider.capabilities.supportsOffline { return "Disabled" }
+        if provider.requiresAPIKey && apiKey.isEmpty { return "Needs key" }
+        return "Ready"
+    }
+
+    private var statusColor: Color {
+        if !configuration.enabled && !provider.capabilities.supportsOffline { return .secondary }
+        if provider.requiresAPIKey && apiKey.isEmpty { return .orange }
+        return .green
+    }
+}
+
+struct PrivacySettingsView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: VaultDesign.Space.lg) {
+            SettingsGroup(title: "Remote Calls") {
+                Picker("Mode", selection: Binding(
+                    get: { model.localSettings.privacyMode },
+                    set: {
+                        model.localSettings.privacyMode = $0
+                        Task { await model.saveSettings() }
+                    }
+                )) {
+                    Text("Ask Before Sending").tag(PrivacyMode.askBeforeSending)
+                    Text("Local Only").tag(PrivacyMode.localOnly)
+                    Text("Allowed for Current Space").tag(PrivacyMode.allowedForCurrentSpace)
+                    Text("Allow Remote").tag(PrivacyMode.allowRemote)
+                    Text("Advanced Manual").tag(PrivacyMode.advancedManual)
+                }
+                Text("Nothing is sent without permission in Ask Before Sending mode.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            SettingsGroup(title: "Provider Run History") {
+                HStack {
+                    Button("Refresh") {
+                        Task { await model.loadProviderRuns() }
+                    }
+                    Button("Clear Provider Logs", role: .destructive) {
+                        Task { await model.clearProviderRuns() }
+                    }
+                    .disabled(model.providerRuns.isEmpty)
+                }
+                if model.providerRuns.isEmpty {
+                    Text("No provider runs recorded.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.providerRuns.prefix(20)) { run in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(run.providerID)
+                                    .font(.callout.weight(.semibold))
+                                VaultStatusBadge(text: run.status, color: run.status == "succeeded" ? .green : (run.status == "cancelled" ? .secondary : .orange))
+                                Spacer()
+                                Text(run.createdAt, style: .relative)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("\(run.operation) · \(run.modelID)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let preview = run.inputPreview {
+                                Text(preview)
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(.vertical, VaultDesign.Space.xs)
+                    }
+                }
+            }
+        }
+        .task {
+            await model.loadProviderRuns()
         }
     }
 }
 
-struct AppKitRemoteConfirmer: RemoteContextConfirmer {
-    func confirmRemoteContext(_ preview: RemoteContextPreview) async -> Bool {
-        await MainActor.run {
-            let alert = NSAlert()
-            alert.messageText = "Send note context to \(preview.providerID)?"
-            alert.informativeText = """
-            Model: \(preview.modelID)
-            Operation: \(preview.operation)
+struct AdvancedSettingsView: View {
+    @EnvironmentObject private var model: AppModel
 
-            \(preview.contextPreview)
-            """
-            alert.addButton(withTitle: "Confirm")
-            alert.addButton(withTitle: "Cancel")
-            return alert.runModal() == .alertFirstButtonReturn
+    var body: some View {
+        SettingsGroup(title: "Technical Details") {
+            LabeledContent("Helper runtime", value: model.helperRuntime)
+            LabeledContent("Helper status", value: model.helperStatus)
+            LabeledContent("Text system", value: model.editorPreferences.textKitMode == .textKit1 ? "TextKit 1" : "TextKit 2 Experimental")
+            LabeledContent("Privacy mode", value: model.localSettings.privacyMode.rawValue)
+            Button("Export Redacted Diagnostics") {
+                Task { await model.exportDiagnostics() }
+            }
+            Text("Model paths, context size, runtime flags, JSON repair settings, local server port, debug logs, and migration diagnostics live here as they become configurable.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
+    }
+}
+
+struct RemoteContextConfirmationView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var showDetails = false
+    let request: RemoteConfirmationRequest
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: VaultDesign.Space.lg) {
+            HStack {
+                Image(systemName: "lock.shield")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Review Remote Context")
+                        .font(.title3.weight(.semibold))
+                    Text("This will send selected note context to \(request.preview.providerID).")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            SettingsGroup(title: "Request") {
+                LabeledContent("Provider", value: request.preview.providerID)
+                LabeledContent("Model", value: request.preview.modelID)
+                LabeledContent("Action", value: request.preview.operation)
+                LabeledContent("Scope", value: "Current note context")
+                LabeledContent("Estimated tokens", value: "\(request.preview.estimatedTokens)")
+                if request.preview.includesSensitiveContent {
+                    VaultStatusBadge(text: "Sensitive context", color: .orange, systemImage: "exclamationmark.triangle")
+                }
+                if !request.preview.sourceTitles.isEmpty {
+                    LabeledContent("Sources", value: request.preview.sourceTitles.joined(separator: ", "))
+                }
+                if !request.preview.objectTitles.isEmpty {
+                    LabeledContent("Objects", value: request.preview.objectTitles.joined(separator: ", "))
+                }
+            }
+
+            SettingsGroup(title: "Context Preview") {
+                ScrollView {
+                    Text(request.preview.contextPreview)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(VaultDesign.Space.sm)
+                }
+                .frame(minHeight: 180)
+                .background(VaultDesign.Colors.surfacePrimary, in: RoundedRectangle(cornerRadius: VaultDesign.Radius.medium, style: .continuous))
+                Toggle("Show details", isOn: $showDetails)
+                if showDetails {
+                    Text("The provider run is logged locally with a context preview and status. API keys stay in Keychain.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            HStack {
+                Button("Cancel") {
+                    model.resolveRemoteConfirmation(false)
+                }
+                Spacer()
+                Button("Send") {
+                    model.resolveRemoteConfirmation(true)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(VaultDesign.Space.xl)
+    }
+}
+
+extension Array where Element: Hashable {
+    func uniquePreservingOrder() -> [Element] {
+        var seen: Set<Element> = []
+        return filter { seen.insert($0).inserted }
     }
 }

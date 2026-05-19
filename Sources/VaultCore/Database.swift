@@ -291,6 +291,84 @@ public final class VaultDatabase: Sendable {
                 }
             }
         }
+        migrator.registerMigration("v3_spec_integrity_and_ai_jobs") { db in
+            try db.alter(table: "notes") { table in
+                table.add(column: "body_format", .text).notNull().defaults(to: "markdownish")
+                table.add(column: "archived_at", .text)
+                table.add(column: "is_sensitive", .boolean).notNull().defaults(to: false)
+                table.add(column: "user_version", .integer).notNull().defaults(to: 1)
+                table.add(column: "content_hash", .text).notNull().defaults(to: "")
+            }
+            try db.execute(sql: "UPDATE notes SET content_hash = body_hash WHERE content_hash = ''")
+
+            try db.alter(table: "spaces") { table in
+                table.add(column: "deleted_at", .text)
+                table.add(column: "is_sensitive", .boolean).notNull().defaults(to: false)
+                table.add(column: "remote_policy", .text).notNull().defaults(to: "inherit")
+            }
+
+            try db.create(table: "embedding_models", ifNotExists: true) { table in
+                table.column("id", .text).primaryKey()
+                table.column("display_name", .text).notNull()
+                table.column("dimension", .integer).notNull()
+                table.column("installed", .boolean).notNull().defaults(to: false)
+                table.column("created_at", .text).notNull()
+                table.column("updated_at", .text).notNull()
+            }
+
+            try db.create(table: "ai_jobs", ifNotExists: true) { table in
+                table.column("id", .text).primaryKey()
+                table.column("kind", .text).notNull()
+                table.column("owner_id", .text).notNull()
+                table.column("status", .text).notNull()
+                table.column("progress", .double).notNull().defaults(to: 0)
+                table.column("error_message", .text)
+                table.column("created_at", .text).notNull()
+                table.column("updated_at", .text).notNull()
+                table.column("cancelled_at", .text)
+            }
+            try db.create(index: "idx_ai_jobs_status", on: "ai_jobs", columns: ["status", "updated_at"], ifNotExists: true)
+
+            try db.create(table: "provider_configs", ifNotExists: true) { table in
+                table.column("provider_id", .text).primaryKey()
+                table.column("enabled", .boolean).notNull().defaults(to: false)
+                table.column("base_url", .text)
+                table.column("default_model", .text)
+                table.column("capabilities_json", .text)
+                table.column("last_tested_at", .text)
+                table.column("last_status", .text)
+                table.column("updated_at", .text).notNull()
+            }
+
+            try db.create(table: "note_snapshots", ifNotExists: true) { table in
+                table.column("id", .text).primaryKey()
+                table.column("note_id", .text).notNull().references("notes", onDelete: .cascade)
+                table.column("title", .text).notNull().defaults(to: "")
+                table.column("body", .text).notNull().defaults(to: "")
+                table.column("body_hash", .text).notNull()
+                table.column("reason", .text).notNull()
+                table.column("created_at", .text).notNull()
+            }
+
+            try db.create(table: "compiler_runs", ifNotExists: true) { table in
+                table.column("id", .text).primaryKey()
+                table.column("note_id", .text).references("notes", onDelete: .cascade)
+                table.column("block_id", .text).references("blocks", onDelete: .setNull)
+                table.column("provider_id", .text).notNull()
+                table.column("model_id", .text).notNull()
+                table.column("status", .text).notNull()
+                table.column("input_hash", .text).notNull()
+                table.column("output_json", .text)
+                table.column("error_message", .text)
+                table.column("created_at", .text).notNull()
+                table.column("duration_ms", .integer)
+            }
+
+            try db.create(index: "idx_notes_deleted_updated", on: "notes", columns: ["deleted_at", "updated_at"], ifNotExists: true)
+            try db.create(index: "idx_notes_space_updated", on: "notes", columns: ["space_id", "updated_at"], ifNotExists: true)
+            try db.create(index: "idx_objects_type_status", on: "objects", columns: ["type", "status"], ifNotExists: true)
+            try db.create(index: "idx_provider_runs_provider_created", on: "provider_runs", columns: ["provider_id", "created_at"], ifNotExists: true)
+        }
         return migrator
     }
 }

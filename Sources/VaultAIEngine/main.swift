@@ -44,7 +44,10 @@ final class VaultAIHTTPServer {
 
     init(port: UInt16, token: String) throws {
         self.token = token
-        self.listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            throw RuntimeError.processFailed("Invalid helper port: \(port)")
+        }
+        self.listener = try NWListener(using: .tcp, on: endpointPort)
     }
 
     func start() throws {
@@ -112,7 +115,7 @@ final class VaultAIHTTPServer {
         let body = request.components(separatedBy: "\r\n\r\n").dropFirst().joined(separator: "\r\n\r\n")
 
         switch (method, path) {
-        case ("GET", "/health"):
+        case ("GET", "/health"), ("GET", "/status"):
             send(status: 200, body: HelperHealth(status: "ok", version: "0.1.0", runtime: runtime.runtimeDescription), on: connection)
         case ("GET", "/models"):
             send(status: 200, body: runtime.helperModels(), on: connection)

@@ -66,6 +66,11 @@ public final class LocalHelperClient: Sendable {
         return response.message
     }
 
+    public func cancel(jobID: String) async throws -> String {
+        let response: HelperActionResponse = try await post("/jobs/cancel", body: HelperJobCancelRequest(id: jobID))
+        return response.message
+    }
+
     public func generate(model: String, prompt: String) async throws -> String {
         let response: HelperGenerateResponse = try await post("/generate", body: HelperGenerateRequest(model: model, prompt: prompt))
         return response.text
@@ -138,6 +143,10 @@ private struct HelperEmbeddingResponse: Codable {
 }
 
 private struct HelperModelActionRequest: Codable {
+    var id: String
+}
+
+private struct HelperJobCancelRequest: Codable {
     var id: String
 }
 

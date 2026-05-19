@@ -26,6 +26,22 @@ public actor ProviderRouter {
         }
     }
 
+    public func listModels(providerID: String) async throws -> [ProviderModel] {
+        try await providerForID(providerID).listModels()
+    }
+
+    public func providerIDs(matching requirement: ProviderRequirement) -> [String] {
+        descriptors.values
+            .filter { requirement.matches($0.capabilities) }
+            .sorted { left, right in
+                if left.capabilities.supportsOffline != right.capabilities.supportsOffline {
+                    return left.capabilities.supportsOffline && !right.capabilities.supportsOffline
+                }
+                return left.displayName < right.displayName
+            }
+            .map(\.id)
+    }
+
     public func generate(providerID: String, request: GenerationRequest, currentSpaceAllowsRemote: Bool = false) async throws -> GenerationResponse {
         let provider = try providerForID(providerID)
         let descriptor = descriptors[providerID] ?? ProviderDescriptor(
@@ -36,7 +52,17 @@ public actor ProviderRouter {
             requiresAPIKey: !provider.capabilities.supportsOffline
         )
         let preview = request.contextPreview ?? String(request.prompt.prefix(900))
-        guard await privacyGate.canSend(provider: descriptor, model: request.model, operation: "generate", contextPreview: preview, currentSpaceAllowsRemote: currentSpaceAllowsRemote) else {
+        guard await privacyGate.canSend(
+            provider: descriptor,
+            model: request.model,
+            operation: "generate",
+            contextPreview: preview,
+            sourceTitles: request.sourceTitles,
+            objectTitles: request.objectTitles,
+            estimatedTokens: request.estimatedTokens,
+            includesSensitiveContent: request.includesSensitiveContent,
+            currentSpaceAllowsRemote: currentSpaceAllowsRemote
+        ) else {
             try await record(providerID: providerID, modelID: request.model, operation: "generate", input: preview, output: nil, status: "cancelled", error: nil, startedAt: Date())
             throw ProviderError.unsupportedOperation("Remote context was not approved")
         }
@@ -61,7 +87,17 @@ public actor ProviderRouter {
             requiresAPIKey: !provider.capabilities.supportsOffline
         )
         let preview = request.contextPreview ?? String(request.prompt.prefix(900))
-        guard await privacyGate.canSend(provider: descriptor, model: request.model, operation: "generate_structured", contextPreview: preview, currentSpaceAllowsRemote: currentSpaceAllowsRemote) else {
+        guard await privacyGate.canSend(
+            provider: descriptor,
+            model: request.model,
+            operation: "generate_structured",
+            contextPreview: preview,
+            sourceTitles: request.sourceTitles,
+            objectTitles: request.objectTitles,
+            estimatedTokens: request.estimatedTokens,
+            includesSensitiveContent: request.includesSensitiveContent,
+            currentSpaceAllowsRemote: currentSpaceAllowsRemote
+        ) else {
             try await record(providerID: providerID, modelID: request.model, operation: "generate_structured", input: preview, output: nil, status: "cancelled", error: nil, startedAt: Date())
             throw ProviderError.unsupportedOperation("Remote context was not approved")
         }
@@ -96,12 +132,41 @@ public actor ProviderRouter {
             modelID: modelID,
             operation: operation,
             inputHash: Hashing.sha256(input),
-            inputPreview: String(input.prefix(500)),
+            inputPreview: safeInputPreview(input),
             outputJSON: output.map { String($0.prefix(4_000)) },
             status: status,
             errorMessage: error,
             durationMilliseconds: Int(Date().timeIntervalSince(startedAt) * 1000)
         )
         try await runStore?.record(run)
+    }
+
+    private func safeInputPreview(_ input: String) -> String {
+        "Context redacted by default. Length: \(input.count) characters. SHA-256: \(Hashing.sha256(input).prefix(12))..."
+    }
+}
+
+public struct ProviderRequirement: Sendable {
+    public var generation: Bool
+    public var structuredOutput: Bool
+    public var embeddings: Bool
+    public var streaming: Bool
+    public var localOnly: Bool
+
+    public init(generation: Bool = false, structuredOutput: Bool = false, embeddings: Bool = false, streaming: Bool = false, localOnly: Bool = false) {
+        self.generation = generation
+        self.structuredOutput = structuredOutput
+        self.embeddings = embeddings
+        self.streaming = streaming
+        self.localOnly = localOnly
+    }
+
+    public func matches(_ capabilities: ModelCapabilities) -> Bool {
+        if generation && !capabilities.supportsGeneration { return false }
+        if structuredOutput && !capabilities.supportsStructuredOutput { return false }
+        if embeddings && !capabilities.supportsEmbeddings { return false }
+        if streaming && !capabilities.supportsStreaming { return false }
+        if localOnly && !capabilities.supportsOffline { return false }
+        return true
     }
 }

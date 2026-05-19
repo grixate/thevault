@@ -6,12 +6,29 @@ public struct RemoteContextPreview: Codable, Equatable, Sendable {
     public var modelID: String
     public var operation: String
     public var contextPreview: String
+    public var sourceTitles: [String]
+    public var objectTitles: [String]
+    public var estimatedTokens: Int
+    public var includesSensitiveContent: Bool
 
-    public init(providerID: String, modelID: String, operation: String, contextPreview: String) {
+    public init(
+        providerID: String,
+        modelID: String,
+        operation: String,
+        contextPreview: String,
+        sourceTitles: [String] = [],
+        objectTitles: [String] = [],
+        estimatedTokens: Int? = nil,
+        includesSensitiveContent: Bool = false
+    ) {
         self.providerID = providerID
         self.modelID = modelID
         self.operation = operation
         self.contextPreview = contextPreview
+        self.sourceTitles = sourceTitles
+        self.objectTitles = objectTitles
+        self.estimatedTokens = estimatedTokens ?? max(1, contextPreview.count / 4)
+        self.includesSensitiveContent = includesSensitiveContent
     }
 }
 
@@ -33,14 +50,39 @@ public struct RemotePrivacyGate: Sendable {
         model: String,
         operation: String,
         contextPreview: String,
+        sourceTitles: [String] = [],
+        objectTitles: [String] = [],
+        estimatedTokens: Int? = nil,
+        includesSensitiveContent: Bool = false,
         currentSpaceAllowsRemote: Bool = false
     ) async -> Bool {
         if provider.capabilities.supportsOffline { return true }
+        if mode == .localOnly {
+            return false
+        }
+        if includesSensitiveContent {
+            if mode == .allowedForCurrentSpace, !currentSpaceAllowsRemote {
+                return false
+            }
+            guard let confirmer else { return false }
+            return await confirmer.confirmRemoteContext(RemoteContextPreview(
+                providerID: provider.id,
+                modelID: model,
+                operation: operation,
+                contextPreview: contextPreview,
+                sourceTitles: sourceTitles,
+                objectTitles: objectTitles,
+                estimatedTokens: estimatedTokens,
+                includesSensitiveContent: true
+            ))
+        }
         switch mode {
         case .localOnly:
             return false
         case .allowedForCurrentSpace:
             return currentSpaceAllowsRemote
+        case .allowRemote:
+            return true
         case .advancedManual:
             return true
         case .askBeforeSending:
@@ -49,7 +91,11 @@ public struct RemotePrivacyGate: Sendable {
                 providerID: provider.id,
                 modelID: model,
                 operation: operation,
-                contextPreview: contextPreview
+                contextPreview: contextPreview,
+                sourceTitles: sourceTitles,
+                objectTitles: objectTitles,
+                estimatedTokens: estimatedTokens,
+                includesSensitiveContent: includesSensitiveContent
             ))
         }
     }
