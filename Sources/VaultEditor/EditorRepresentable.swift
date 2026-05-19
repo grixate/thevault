@@ -125,6 +125,7 @@ public final class VaultTextViewCoordinator: NSObject, NSTextViewDelegate {
     private var selectionTask: Task<Void, Never>?
     private var styleTask: Task<Void, Never>?
     private var textChangeTask: Task<Void, Never>?
+    private var backlinkReplacementRange: NSRange?
 
     init(parent: EditorRepresentable) {
         self.parent = parent
@@ -135,6 +136,7 @@ public final class VaultTextViewCoordinator: NSObject, NSTextViewDelegate {
         VaultLog.editor.debug("text_change_received")
         EditorCommandController.shared.focus(textView, sourceReferenceProvider: sourceReferenceProvider)
         let latest = textView.string
+        showBacklinkAutocompleteIfNeeded(in: textView)
         textChangeTask?.cancel()
         textChangeTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 120_000_000)
@@ -202,6 +204,48 @@ public final class VaultTextViewCoordinator: NSObject, NSTextViewDelegate {
             guard !Task.isCancelled else { return }
             MarkdownStylingEngine.apply(to: textView, preferences: parent.preferences)
         }
+    }
+
+    private func showBacklinkAutocompleteIfNeeded(in textView: NSTextView) {
+        guard !noteTitles.isEmpty else { return }
+        let selected = textView.selectedRange()
+        guard selected.length == 0 else { return }
+        let text = textView.string as NSString
+        guard selected.location <= text.length else { return }
+        let paragraphRange = text.paragraphRange(for: NSRange(location: selected.location, length: 0))
+        let beforeCursorRange = NSRange(location: paragraphRange.location, length: selected.location - paragraphRange.location)
+        let beforeCursor = text.substring(with: beforeCursorRange)
+        guard let match = beforeCursor.range(of: #"\[\[([^\]\n]*)$"#, options: .regularExpression) else { return }
+        let query = String(beforeCursor[match].dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = noteTitles
+            .filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }
+            .prefix(8)
+        guard !matches.isEmpty else { return }
+        backlinkReplacementRange = NSRange(location: beforeCursorRange.location + (beforeCursor as NSString).range(of: String(beforeCursor[match])).location, length: (beforeCursor[match] as NSString).length)
+
+        let menu = NSMenu(title: "Linked Notes")
+        for title in matches {
+            let item = NSMenuItem(title: title, action: #selector(insertBacklink(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = title
+            menu.addItem(item)
+        }
+        if let window = textView.window {
+            let screenRect = textView.firstRect(forCharacterRange: selected, actualRange: nil)
+            let windowPoint = window.convertPoint(fromScreen: screenRect.origin)
+            let point = textView.convert(windowPoint, from: nil)
+            menu.popUp(positioning: menu.items.first, at: point, in: textView)
+        }
+    }
+
+    @objc private func insertBacklink(_ sender: NSMenuItem) {
+        guard let title = sender.representedObject as? String,
+              let range = backlinkReplacementRange,
+              let textView = EditorCommandController.shared.currentText else { return }
+        let length = (textView as NSString).length
+        guard NSMaxRange(range) <= length else { return }
+        EditorCommandController.shared.replace(range: BlockRange(startUTF16: range.location, lengthUTF16: range.length), with: "[[\(title)]]")
+        backlinkReplacementRange = nil
     }
 }
 

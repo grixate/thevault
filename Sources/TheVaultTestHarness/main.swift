@@ -20,25 +20,29 @@ func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
     }
 }
 
-try testMigrationsCreateRequiredTables()
-try await testNotesPersistAndSearchThroughFTS()
-try testBlockParserKeepsIDsStableForNormalEdits()
-try testUngroundedObjectProposalIsRejected()
-try await testLocalOnlyPrivacyBlocksRemoteProvider()
-try await testObjectSourceChangeMarksExistingObjectStale()
-try await testSemanticSearchFindsRelatedNote()
-try await testAttachmentStorePersistsMetadataAndFile()
-try await testSpacesAndRestoreFlow()
-try await testTagsAssignAndFilterNotes()
-try await testProviderRouterLogsCancelledRemotePreview()
-try testObjectExtractionPayloadDecodesSnakeCase()
-try testFallbackTitleRules()
-try await testEditorFoundationMigrationAndDraftRecovery()
-try testBlockParserSourceRangesAndTypes()
-try testUTF16RangesRoundTripMixedText()
-try await testObjectSourceSpanValidation()
-try await testNoteVersionSnapshotsPersist()
-print("TheVaultTestHarness: all checks passed")
+if CommandLine.arguments.contains("--performance") {
+    try await runEditorPerformanceSmoke()
+} else {
+    try testMigrationsCreateRequiredTables()
+    try await testNotesPersistAndSearchThroughFTS()
+    try testBlockParserKeepsIDsStableForNormalEdits()
+    try testUngroundedObjectProposalIsRejected()
+    try await testLocalOnlyPrivacyBlocksRemoteProvider()
+    try await testObjectSourceChangeMarksExistingObjectStale()
+    try await testSemanticSearchFindsRelatedNote()
+    try await testAttachmentStorePersistsMetadataAndFile()
+    try await testSpacesAndRestoreFlow()
+    try await testTagsAssignAndFilterNotes()
+    try await testProviderRouterLogsCancelledRemotePreview()
+    try testObjectExtractionPayloadDecodesSnakeCase()
+    try testFallbackTitleRules()
+    try await testEditorFoundationMigrationAndDraftRecovery()
+    try testBlockParserSourceRangesAndTypes()
+    try testUTF16RangesRoundTripMixedText()
+    try await testObjectSourceSpanValidation()
+    try await testNoteVersionSnapshotsPersist()
+    print("TheVaultTestHarness: all checks passed")
+}
 
 func testMigrationsCreateRequiredTables() throws {
         let db = try VaultDatabase(writer: DatabaseQueue())
@@ -332,6 +336,82 @@ func testNoteVersionSnapshotsPersist() async throws {
     let fetched = try await versions.versions(noteID: note.id)
     try expect(fetched.first?.body == "Original body", "note version body did not persist")
     try expect(fetched.first?.reason == "manual_snapshot", "note version reason did not persist")
+}
+
+func runEditorPerformanceSmoke() async throws {
+    var results: [(String, Double, Double)] = []
+    let parser = BlockParser()
+    let largeBody = makeLargeBody(targetCharacters: 120_000)
+    let note = Note(id: "note_perf", title: "Performance", body: largeBody)
+
+    let parseMS = try measureMilliseconds {
+        let blocks = parser.parse(note: note)
+        try expect(blocks.count > 1_000, "large note parse returned too few blocks")
+        try expect(blocks.contains { $0.type == .checkbox }, "large note parse missed checkbox blocks")
+        try expect(blocks.contains { $0.type == .code }, "large note parse missed code blocks")
+    }
+    results.append(("parse_120k_chars_ms", parseMS, 700))
+
+    let rangeMS = try measureMilliseconds {
+        for _ in 0..<500 {
+            let range = try TextRange.utf16Range(of: "семантический поиск", in: largeBody).unwrap("performance quote missing")
+            try expect(TextRange.safeSubstring(range, in: largeBody) == "семантический поиск", "performance range round-trip failed")
+        }
+    }
+    results.append(("utf16_quote_500x_ms", rangeMS, 250))
+
+    let db = try VaultDatabase(writer: DatabaseQueue())
+    let repo = NoteRepository(database: db)
+    let search = SearchService(database: db)
+    let upsertMS = try await measureMillisecondsAsync {
+        try await repo.upsert(note)
+    }
+    results.append(("sqlite_upsert_parse_120k_ms", upsertMS, 1_500))
+
+    let searchMS = try await measureMillisecondsAsync {
+        let found = try await search.search("semantic local-first offline")
+        try expect(found.contains { $0.id == note.id }, "large note FTS search did not find note")
+    }
+    results.append(("fts_search_120k_ms", searchMS, 250))
+
+    for (name, value, budget) in results {
+        print("\(name): \(String(format: "%.2f", value)) / budget \(String(format: "%.0f", budget)) ms")
+        try expect(value <= budget, "\(name) exceeded budget: \(value)ms > \(budget)ms")
+    }
+    print("TheVaultTestHarness: performance smoke passed")
+}
+
+func measureMilliseconds(_ work: () throws -> Void) throws -> Double {
+    let start = Date()
+    try work()
+    return Date().timeIntervalSince(start) * 1_000
+}
+
+func measureMillisecondsAsync(_ work: () async throws -> Void) async throws -> Double {
+    let start = Date()
+    try await work()
+    return Date().timeIntervalSince(start) * 1_000
+}
+
+func makeLargeBody(targetCharacters: Int) -> String {
+    let seed = [
+        "# Editor performance",
+        "The Vault should keep writing local-first and immediate.",
+        "Привет, The Vault keeps семантический поиск source ranges stable.",
+        "- [ ] Verify checkbox behavior with emoji 🧠✨ inside text.",
+        "- Bullet item with https://example.com/a/very/long/link for link styling.",
+        "> Quiet quote block for source highlights.",
+        "```swift",
+        "let editor = \"native\"",
+        "```",
+        "![[attachment:att_perf]]"
+    ].joined(separator: "\n")
+    var body = ""
+    while body.count < targetCharacters {
+        body += seed
+        body += "\n\n"
+    }
+    return body
 }
 
 struct RejectingConfirmer: RemoteContextConfirmer {
