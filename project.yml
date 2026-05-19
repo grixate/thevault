@@ -1,0 +1,140 @@
+name: TheVault
+options:
+  minimumXcodeGenVersion: 2.45.0
+  deploymentTarget:
+    macOS: "14.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+packages:
+  GRDB:
+    url: https://github.com/groue/GRDB.swift.git
+    from: 6.29.0
+targets:
+  VaultCore:
+    type: framework
+    platform: macOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thevault.VaultCore
+    info:
+      path: Sources/VaultCore/Info.plist
+      properties:
+        CFBundleIdentifier: com.thevault.VaultCore
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+    sources:
+      - Sources/VaultCore
+    dependencies:
+      - package: GRDB
+        product: GRDB
+  VaultAI:
+    type: framework
+    platform: macOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thevault.VaultAI
+    info:
+      path: Sources/VaultAI/Info.plist
+      properties:
+        CFBundleIdentifier: com.thevault.VaultAI
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+    sources:
+      - Sources/VaultAI
+    dependencies:
+      - target: VaultCore
+  VaultEditor:
+    type: framework
+    platform: macOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thevault.VaultEditor
+    info:
+      path: Sources/VaultEditor/Info.plist
+      properties:
+        CFBundleIdentifier: com.thevault.VaultEditor
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+    sources:
+      - Sources/VaultEditor
+    dependencies:
+      - target: VaultCore
+  TheVaultApp:
+    type: application
+    platform: macOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.thevault.app
+        CODE_SIGN_STYLE: Automatic
+    sources:
+      - Sources/TheVaultApp
+    info:
+      path: Sources/TheVaultApp/Info.plist
+      properties:
+        CFBundleDisplayName: The Vault
+        CFBundleIdentifier: com.thevault.app
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "14.0"
+        NSPrincipalClass: NSApplication
+    dependencies:
+      - target: VaultCore
+      - target: VaultAI
+      - target: VaultEditor
+    postBuildScripts:
+      - name: Bundle llama.cpp Runtime
+        basedOnDependencyAnalysis: false
+        script: |
+          "$SRCROOT/Scripts/bundle-llama-runtime.sh"
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/LlamaRuntime/bin/llama-cli
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/LlamaRuntime/bin/llama-embedding
+      - name: Copy VaultAIEngine
+        script: |
+          HELPER_SRC="$BUILT_PRODUCTS_DIR/VaultAIEngine"
+          HELPER_DST="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/MacOS/VaultAIEngine"
+          if [ -x "$HELPER_SRC" ]; then
+            cp "$HELPER_SRC" "$HELPER_DST"
+            codesign --force --sign - --timestamp=none "$HELPER_DST" || true
+          fi
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/VaultAIEngine
+  VaultAIEngine:
+    type: tool
+    platform: macOS
+    settings:
+      base:
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path @executable_path/../Frameworks $(BUILT_PRODUCTS_DIR) $(BUILT_PRODUCTS_DIR)/PackageFrameworks"
+    sources:
+      - Sources/VaultAIEngine
+    dependencies:
+      - target: VaultCore
+      - target: VaultAI
+  TheVaultTestHarness:
+    type: tool
+    platform: macOS
+    settings:
+      base:
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path @executable_path/../Frameworks $(BUILT_PRODUCTS_DIR) $(BUILT_PRODUCTS_DIR)/PackageFrameworks"
+    sources:
+      - Sources/TheVaultTestHarness
+    dependencies:
+      - target: VaultCore
+      - target: VaultAI
+schemes:
+  TheVaultApp:
+    build:
+      targets:
+        TheVaultApp: all
+        VaultAIEngine: all
+    run:
+      config: Debug
+  TheVaultTestHarness:
+    build:
+      targets:
+        TheVaultTestHarness: all
+    run:
+      config: Debug
